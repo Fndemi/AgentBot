@@ -5,28 +5,53 @@
 #
 # A line with TODO in it is left out of every draft, numbers and all, until it is filled in
 # (take the word TODO out when you do).
+#
+# Proposal style: short and easy to read (plain words, short paragraphs, the price as a small
+# list), and always end with one clear next step: a 20-minute meeting with two times and
+# "or tell me which day suits you better", or, if a meeting is unlikely, ask for the best
+# phone number and time to call them.
 
 company: TalkSasa Communications Ltd
+about: A Nairobi-based bulk SMS provider
 website: talksasa.com
+email: sales@talksasa.com
 phone:
   - 0781 000 403
   - 0712 295 880
+address: Viewpark Towers, 13th Floor, Monrovia Street, Nairobi
+
+clients_we_may_name:
+  - Isuzu
+  - Sun King
+  - Centipid
 
 services:
-  - Bulk SMS to your customers, members or staff, sent from your own sender name
-  - An SMS API so your own system can send messages automatically
-  - Reseller accounts, with a separate account for each of your clients
+  - Bulk SMS to your customers, members or staff from a web portal (Excel/contact upload, scheduling, personalised messages)
+  - An SMS API (REST) with delivery reports, so your own system can send messages automatically
+  - Transactional alerts and OTP/two-factor codes
+  - Reseller accounts with a white-label portal, with a separate account for each of your clients
 
 pricing:
-  per_sms: KES 0.25 per SMS
-  # Other price tiers, e.g. by monthly volume. Fill these in and remove TODO to let drafts use them.
-  tiers:
-    - TODO volume tier 1 (e.g. "KES ... per SMS from ... SMS a month")
-    - TODO volume tier 2
-  reseller: TODO reseller account pricing
+  rule: The price per SMS depends on the size of each top-up
+  tier_1: "Top-ups up to KES 10,000: KES 0.35 per SMS"
+  tier_2: "Top-ups of KES 10,001 - 30,000: KES 0.30 per SMS"
+  tier_3: "Top-ups of KES 30,001 and above: KES 0.25 per SMS"
+  from_rate: "From KES 0.25 per SMS (the rate for top-ups of KES 30,001 and above)"
+  negotiable: Prices are negotiable, especially for larger volumes
+  reseller: Reseller (wholesale) rates are shared on request - never quote a reseller price
+
+credits: SMS credits never expire
+payment: M-Pesa, Airtel Money or bank transfer
+
+sender_id:
+  generic: A free generic sender ID when you sign up
+  own_name: We register your own sender name with each network, usually ready in under 24 hours
+  fees:
+    safaricom: KES 6,950 one-time
+    airtel: KES 7,500 one-time
 
 setup: Your account is set up in 1 day
 free_test: 50 test SMS to try the service before you pay
-sender_name: We help you register your own sender name, so messages show your name instead of a number
-reseller: Reseller accounts, with a separate account for each of your clients, so you can manage them one by one
 api: Free API integration support from our team
+tier_2_extras: "From top-ups of KES 10,001: premium delivery routes, webhooks, multi-user accounts, custom integrations and a 99.9% uptime SLA"
+support: 24/7 support from our Nairobi team

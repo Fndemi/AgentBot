@@ -75,10 +75,16 @@ def test_the_facts_file_has_the_agreed_facts_and_leaves_todo_lines_out():
 def test_numbers_not_in_the_facts_are_found():
     known = proposals.fact_numbers()
     text = "KES 0.25 per SMS, or KES 0.20 from 10,000 SMS. 50 test SMS, 20% off this month."
-    assert proposals.unknown_numbers(text, known) == ["0.20", "10000", "20"]
+    assert proposals.unknown_numbers(text, known) == ["0.20", "20"]   # 10,000 is a top-up tier in the facts
     warnings = proposals.warnings_for("Subject", text, known)
-    assert "0.20, 10000, 20" in warnings[0] and '"% off"' in warnings[1]
+    assert "0.20, 20" in warnings[0] and '"% off"' in warnings[1]
     assert proposals.warnings_for(DRAFT["subject"], DRAFT["body"], known) == []
+
+
+AI_PARTS = {"why": "You told us you want to remind your members about loan repayments by SMS.",
+            "uses": ["Loan repayment reminders before each due date", "AGM notices to every member",
+                     "Monthly statements on members' phones", "Bulk plans from KES 0.18"],
+            "own_sender_name": False, "meeting_unlikely": False}
 
 
 def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, monkeypatch):
@@ -86,7 +92,7 @@ def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, 
 
     def fake_ask(prompt, groq_model=None):
         asked.append((prompt, groq_model))
-        return json.dumps({"subject": DRAFT["subject"], "body": DRAFT["body"] + " Bulk plans from KES 0.18."})
+        return json.dumps(AI_PARTS)
 
     monkeypatch.setattr(proposals.classifier, "ask", fake_ask)
     monkeypatch.setattr(config, "WRITER_MODEL", "writer-model-x")
@@ -94,13 +100,13 @@ def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, 
         r = team[who].post("/api/crm/proposals/draft", json=FORM)
         assert r.status_code == 200, r.text
     d = r.json()
-    assert d["subject"] == DRAFT["subject"] and d["body"].startswith("Hello Jane,")
-    assert d["unknown_numbers"] == ["0.18"] and "0.18" in d["warnings"][0]
+    assert d["subject"] == "Bulk SMS proposal for Acme SACCO" and d["body"].startswith("Hello Jane,")
+    assert d["unknown_numbers"] == ["0.18"] and "0.18" in d["warnings"][0]   # an AI-made price is flagged
+    assert set(proposals.numbers_in(" ".join(d["slots"]))) <= set(d["known_numbers"])   # the meeting times aren't
     prompt, model = asked[0]
     assert model == "writer-model-x"
-    assert "KES 0.25 per SMS" in prompt and "TODO" not in prompt
-    assert "Jane Wanjiru" in prompt and "Acme SACCO" in prompt and "loan reminders" in prompt and "SMS service" in prompt
-    assert "Never invent" in prompt and '"you"' in prompt
+    assert "Acme SACCO" in prompt and "loan reminders" in prompt and "SMS service" in prompt
+    assert "KES" not in prompt and "say NOTHING about TalkSasa" in prompt   # it writes only the parts about them
     assert outbox == []                                      # drafting never sends
     assert db.find_lead_by_email("jane@acme.co.ke") is None  # nor records anything
 
@@ -144,7 +150,7 @@ def test_a_proposal_goes_from_the_senders_own_mailbox_with_their_signature_and_t
     assert mailbox.email == "asha@talksasa.co.ke" and mailbox.password == ASHA_PW
     plain = msg.get_body(("plain",)).get_content()
     assert plain.startswith(DRAFT["body"])
-    assert plain.rstrip().endswith("Asha\nTalkSasa Communications Ltd\n+254 711 111111\nasha@talksasa.co.ke")
+    assert plain.rstrip().endswith("Asha\n+254 711 111111\nasha@talksasa.co.ke")   # name, phone and email
     assert [p.get_filename() for p in msg.iter_attachments()] == [sender.attachment().name]
     assert ASHA_PW not in r.text and ASHA_PW not in str(mailbox) and ASHA_PW not in everything_stored()
 
@@ -156,7 +162,7 @@ def test_without_a_mailbox_it_goes_from_the_crm_address_with_reply_to_the_sender
     assert mailbox is None
     assert msg["From"] == "Asha from TalkSasa <sales@talksasa.co.ke>"
     assert msg["Reply-To"] == "asha@talksasa.co.ke" and msg["Cc"] == "sales@talksasa.com"
-    assert list(msg.iter_attachments()) == []  # the PDF only when asked for
+    assert [p.get_filename() for p in msg.iter_attachments()] == [sender.attachment().name]   # by default
     setup = team["asha"].get("/api/crm/proposals/setup").json()
     assert not setup["own_mailbox"] and setup["reply_to"] == "asha@talksasa.co.ke"
 
@@ -549,3 +555,138 @@ def test_the_new_settings_are_documented_with_placeholders_only():
         assert name in example and name in readme
     line = next(l for l in example.splitlines() if re.match(r"#?\s*CRM_MAILBOXES=", l))
     assert "your-password" in line or "PASSWORD" in line.upper()
+
+
+# ---------------------------------------------------------------- the default proposal
+
+class Form:
+    to = "jane@umojasacco.co.ke"
+    contact_name = "Jane Wanjiru"
+    company = "Umoja SACCO"
+    website = ""
+    proposal_type = "sms"
+    notes = "A SACCO with about 2,000 members."
+
+
+SLOTS = ("Tuesday 9 Dec at 10am", "Thursday 11 Dec at 2pm")
+USES = ["Loan repayment reminders", "AGM notices", "Monthly statements"]
+
+
+def compose(form=Form, own_name=False, unlikely=False, uses=USES):
+    return proposals.compose(form, "You want to keep your 2,000 members informed.", uses, own_name, unlikely, SLOTS)
+
+
+def test_every_draft_has_the_default_shape():
+    d = compose()
+    body = d["body"]
+    assert d["subject"] == "Bulk SMS proposal for Umoja SACCO"
+    order = ["Hello Jane,", "You want to keep your 2,000 members informed.",
+             "TalkSasa is a Nairobi-based bulk SMS provider. Our clients include Isuzu, Sun King and Centipid.",
+             "SMS could help you:\n- Loan repayment reminders\n- AGM notices\n- Monthly statements",
+             "What you get:\n- A web portal",
+             "- An SMS API with delivery reports, and free API integration support from our team",
+             "- Your own sender name, usually ready in under 24 hours", "- 24/7 support from our Nairobi team",
+             "- Top-ups up to KES 10,000: KES 0.35 per SMS", "- Top-ups of KES 10,001 - 30,000: KES 0.30 per SMS",
+             "- Top-ups of KES 30,001 and above: KES 0.25 per SMS",
+             "Prices are negotiable, especially for larger volumes. SMS credits never expire.",
+             "Getting started:\n1. Your account is set up in 1 day.\n2. You get 50 test SMS to try the service "
+             "before you pay.\n3. You go live.",
+             "Could we meet for 20 minutes on Tuesday 9 Dec at 10am or Thursday 11 Dec at 2pm? "
+             "If neither works, just tell me which day suits you better."]
+    at = [body.index(part) for part in order]
+    assert at == sorted(at)
+    assert body.rstrip().endswith("which day suits you better.")
+    assert "one-time" not in body and "6,950" not in body      # no sender ID fees unless they need their own name
+    assert "eseller" not in body                                # nor anything about resellers
+    assert proposals.unknown_numbers(d["subject"] + body, proposals.known_numbers(SLOTS)) == ["2000"]   # from the notes
+
+
+def test_sender_id_fees_only_when_they_need_their_own_name():
+    body = compose(own_name=True)["body"]
+    assert "Registering your own sender name is a one-time fee: KES 6,950 with Safaricom and KES 7,500 with Airtel." in body
+
+
+def test_a_call_instead_of_a_meeting_when_one_is_unlikely():
+    body = compose(unlikely=True)["body"]
+    assert body.rstrip().endswith("What's the best phone number and time to call you? I'll keep it short.")
+    assert "20 minutes" not in body and SLOTS[0] not in body
+
+
+def test_reseller_proposals_never_quote_a_reseller_price():
+    class Reseller(Form):
+        proposal_type = "reseller"
+    body = compose(Reseller)["body"]
+    assert "Reseller accounts with a white-label portal" in body
+    assert "Reseller (wholesale) rates are shared on request." in body and "never quote" not in body
+    prices = re.findall(r"KES [\d.,]+", body)
+    assert prices == ["KES 10,000", "KES 0.35", "KES 10,001", "KES 0.30", "KES 30,001", "KES 0.25"]
+
+
+def test_no_greeting_name_without_a_contact():
+    class NoName(Form):
+        contact_name = ""
+    assert compose(NoName)["body"].startswith("Hello,\n")
+
+
+def test_the_notes_decide_the_sender_name_fees_and_the_call_even_if_the_ai_misses_them(monkeypatch):
+    monkeypatch.setattr(proposals.classifier, "ask", lambda prompt, groq_model=None: json.dumps(
+        {"why": "You run a busy SACCO.", "uses": USES, "own_sender_name": False, "meeting_unlikely": False}))
+
+    class Busy(Form):
+        notes = "Wants messages to show their own sender name. The CEO is too busy to meet, prefers a call."
+    body = proposals.draft(Busy)["body"]
+    assert "one-time fee" in body and "best phone number and time to call you" in body
+
+
+def test_a_draft_needs_three_uses(monkeypatch):
+    monkeypatch.setattr(proposals.classifier, "ask", lambda prompt, groq_model=None: json.dumps(
+        {"why": "Hi.", "uses": ["one", "two"]}))
+    with pytest.raises(ValueError):
+        proposals.draft(Form)
+
+
+def test_no_pdf_when_the_sender_unticks_it(team, outbox):
+    assert propose(team["asha"], attach_profile=False).status_code == 200
+    [(msg, _)] = outbox
+    assert list(msg.iter_attachments()) == []
+
+
+def test_the_facts_file_has_the_price_tiers_sender_id_fees_and_clients():
+    f = proposals.facts()
+    assert [f["pricing"][k] for k in ("tier_1", "tier_2", "tier_3")] == [
+        "Top-ups up to KES 10,000: KES 0.35 per SMS", "Top-ups of KES 10,001 - 30,000: KES 0.30 per SMS",
+        "Top-ups of KES 30,001 and above: KES 0.25 per SMS"]
+    assert f["sender_id"]["fees"] == {"safaricom": "KES 6,950 one-time", "airtel": "KES 7,500 one-time"}
+    assert f["clients_we_may_name"] == ["Isuzu", "Sun King", "Centipid"]
+
+
+# ---------------------------------------------------------------- "from" prices in the bot's templates
+
+def template_files():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent / "templates"
+    return [p for p in root.rglob("*.txt") if "legacy" not in p.parts]
+
+
+def test_our_price_is_always_a_from_price_in_the_templates():
+    for path in template_files():
+        text = path.read_text(encoding="utf-8")
+        assert "at our rate of" not in text, path
+        for m in re.finditer(r"(\S+ )(KES 0\.25|\{price_from\}) per SMS", text):
+            assert m.group(1) == "from ", (path, m.group(0))
+
+
+def test_cost_examples_at_our_price_say_from_about():
+    for path in template_files():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if re.search(r"(KES 0\.25|\{price_from\}) per SMS", line) and "about KES" in line:
+                assert re.search(r"from about KES", line) and not re.search(r"(?<!from )about KES", line), (path, line)
+
+
+def test_price_from_renders_as_kes_0_25():
+    for kind, name in (("first", "ecommerce_C"), ("first", "sacco_C"), ("followup", "sacco_C")):
+        subject, body = crm._read_template(kind, crm._template_path(kind, name))
+        text = crm._render(kind, name, subject, body)["text"]
+        assert "from KES 0.25 per SMS" in text and "{price_from}" not in text, name
+    assert "from about KES 3,750 at prices from KES 0.25 per SMS" in crm._render(
+        "first", "ecommerce_C", *crm._read_template("first", crm._template_path("first", "ecommerce_C")))["text"]

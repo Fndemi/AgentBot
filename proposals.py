@@ -108,51 +108,146 @@ def warnings_for(subject, body, known=None, facts=None):
 
 
 # ---------------------------------------------------------------- the draft
+# Every draft has the same simple shape, short enough to read in a minute. The AI writes only what
+# depends on the form notes (why we're writing, and 3-4 ways SMS would help them) and says whether
+# they need their own sender name and whether a meeting is unlikely. Everything about TalkSasa
+# (who we are, what you get, the prices, getting started) is taken from company_facts.yaml as it
+# is, so a draft can't state a price, client or feature the file doesn't have. Reseller prices
+# are never quoted.
 
-PROMPT = """You write a short proposal email from TalkSasa, a Kenyan bulk SMS company, to one organisation.
+MEETING_MINUTES = 20
+# Numbers the fixed parts of a draft use that aren't facts: the meeting length and the steps
+LAYOUT_NUMBERS = {str(MEETING_MINUTES), "1", "2", "3"}
+UNLIKELY_MEETING = re.compile(r"\b(won'?t|will not|unlikely to|doesn'?t want to|does not want to|not keen to|no time to|"
+                              r"can'?t|cannot|prefers? not to)\s+(meet|a meeting|meetings)\b|\bno meetings?\b|"
+                              r"\b(prefers?|rather have|wants?) a (phone )?call\b|\bcall (him|her|them) instead\b|\btoo busy\b",
+                              re.I)
+OWN_NAME = re.compile(r"\b(own|their|its|our|his|her) (sender ?(name|id)|name)\b|\bsender ?(name|id)\b|\bbrand(ed)?\b", re.I)
 
-FACTS ABOUT TALKSASA (the only things you may say about TalkSasa):
-\"\"\"
-{facts}
-\"\"\"
+PROMPT = """You help write a short proposal email from TalkSasa, a Kenyan bulk SMS company, to one organisation.
+Write only the parts below, from our salesperson's notes. The rest of the email (who TalkSasa is,
+what they get, prices, how to start) is written already, so say NOTHING about TalkSasa yourself.
 
-THE ORGANISATION (from our salesperson's form):
-Contact name: {contact}
+THE ORGANISATION:
 Company: {company}
 Website: {website}
 What the proposal is about: {kind}
 Notes on the company and what it needs: \"\"\"{notes}\"\"\"
 
-Rules:
-- Write to the contact in the second person ("you", "your team"): plain, warm and direct, as one person writing to another. No hype, no exclamation marks, no buzzwords.
-- Body: 90 to 170 words, short paragraphs, plain text. No markdown, no links except talksasa.com.
-- Start with "Hello {greeting_name}," and end with one clear next step (a short call, or trying the free test SMS). No sign-off and no signature: ours is added.
-- For anything about TalkSasa (prices, numbers, timings, services, features) use ONLY the facts above, word for word where you can. Never invent or estimate a price, price tier, discount, offer, deadline, client name, testimonial, statistic or feature that isn't in the facts. If they need something the facts don't cover, say we'll confirm it on a call.
-- Use only the facts that matter for "{kind}" and their needs.
-- Say nothing about the organisation beyond what the form says.
-- Subject: short and specific to them, at most 8 words, no clickbait.
+Write:
+- "why": one or two short sentences, to them ("you", "your"), on why we're writing, from the notes. Plain and warm, no hype, no exclamation marks.
+- "uses": 3 or 4 ways SMS would help them, each one short line (at most 14 words), specific to their notes. No prices, no TalkSasa features.
+- "own_sender_name": true only if the notes say they want messages to show their own name (a sender name or sender ID).
+- "meeting_unlikely": true only if the notes say they are unlikely to meet (busy, prefer a phone call, no meetings).
 
-Return ONLY JSON: {{"subject": "...", "body": "..."}}"""
+Never invent anything about them that the notes don't say, and never mention a price, discount or client.
+Return ONLY JSON: {{"why": "...", "uses": ["...", "..."], "own_sender_name": false, "meeting_unlikely": false}}"""
 
 
 def _clean_line(value, limit):
     return re.sub(r"\s+", " ", (value or "")).strip()[:limit]
 
 
-def draft(form):
-    """{"subject", "body"} written by WRITER_MODEL from the form and the facts file."""
+def facts():
+    """company_facts.yaml as data, without its TODO lines."""
+    return yaml.safe_load(facts_text()) or {}
+
+
+def _fact(data, *path):
+    value = data
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    if value in (None, "", []):
+        raise ValueError(f"company_facts.yaml has no {'.'.join(path)}")
+    return value
+
+
+def _sentence(text):
+    text = str(text).strip()
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def _list_text(items):
+    items = [str(i) for i in items]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def slots_for(to):
+    """The two meeting times offered (as the bot's own emails offer them), the same for one recipient on one day."""
+    import rotation
+    return rotation.slots(f"proposal:{(to or '').lower()}", 1)
+
+
+def known_numbers(slot_texts=()):
+    """Numbers a draft may use without a highlight: the facts', the layout's and the meeting times'."""
+    known = fact_numbers() | LAYOUT_NUMBERS
+    for text in slot_texts:
+        known |= set(numbers_in(text))
+    return known
+
+
+def compose(form, why, uses, own_sender_name, meeting_unlikely, slots):
+    """The draft's subject and text, in the default shape, from the AI's parts and the facts file."""
+    f = facts()
     contact = _clean_line(form.contact_name, 100)
-    prompt = PROMPT.format(facts=facts_text(), contact=contact or "(not given)",
-                           company=_clean_line(form.company, 200), website=_clean_line(form.website, 200) or "(not given)",
-                           kind=TYPES[form.proposal_type], notes=(form.notes or "").strip()[:3000] or "(none)",
-                           greeting_name=contact.split(" ")[0] if contact else "there")
+    first = contact.split(" ")[0] if contact else ""
+    company = _clean_line(form.company, 200)
+    portal = _fact(f, "services")[0]
+    portal_extras = portal[portal.find("("):] if "(" in portal else ""
+    pricing = _fact(f, "pricing")
+    own_name = _fact(f, "sender_id", "own_name")
+    own_name = re.sub(r"^We register your own sender name with each network, ", "", own_name)
+    fees = _fact(f, "sender_id", "fees")
+    get = [f"A web portal to send to your customers, members or staff {portal_extras}".rstrip(),
+           f"An SMS API with delivery reports, and {_fact(f, 'api')[0].lower() + _fact(f, 'api')[1:]}",
+           f"Your own sender name, {own_name}",
+           _fact(f, "support")]
+    if form.proposal_type == "reseller":
+        get.insert(2, next(s for s in _fact(f, "services") if s.lower().startswith("reseller")))
+    tiers = [pricing[k] for k in sorted(pricing) if re.fullmatch(r"tier_\d+", k)]
+    if not tiers:
+        raise ValueError("company_facts.yaml has no pricing.tier_1")
+    lines = [f"Hello {first}," if first else "Hello,", "",
+             why.strip(), "",
+             f"TalkSasa is {_fact(f, 'about')[0].lower() + _fact(f, 'about')[1:]}. "
+             f"Our clients include {_list_text(_fact(f, 'clients_we_may_name'))}.", "",
+             "SMS could help you:"] + [f"- {u.strip().rstrip('.')}" for u in uses] + ["",
+             "What you get:"] + [f"- {g}" for g in get] + ["",
+             f"Pricing ({pricing['rule'][0].lower() + pricing['rule'][1:]}):" if pricing.get("rule") else "Pricing:"] \
+        + [f"- {t}" for t in tiers] \
+        + [f"{_sentence(_fact(f, 'pricing', 'negotiable'))} {_sentence(_fact(f, 'credits'))}"]
+    if form.proposal_type == "reseller" and pricing.get("reseller"):
+        lines.append(_sentence(pricing["reseller"].split(" - ")[0]))   # never a reseller price
+    if own_sender_name:
+        lines.append("Registering your own sender name is a one-time fee: "
+                     + _list_text(f"{v} with {k.capitalize()}" for k, v in fees.items()).replace(" one-time", "") + ".")
+    lines += ["", "Getting started:",
+              f"1. {_sentence(_fact(f, 'setup'))}",
+              f"2. You get {_sentence(_fact(f, 'free_test'))}",
+              "3. You go live.", ""]
+    if meeting_unlikely:
+        lines.append("What's the best phone number and time to call you? I'll keep it short.")
+    else:
+        lines.append(f"Could we meet for {MEETING_MINUTES} minutes on {slots[0]} or {slots[1]}? "
+                     "If neither works, just tell me which day suits you better.")
+    return {"subject": f"Bulk SMS proposal for {company}", "body": "\n".join(lines)}
+
+
+def draft(form):
+    """{"subject", "body", "slots"}: the default proposal, its notes-specific parts written by WRITER_MODEL."""
+    notes = (form.notes or "").strip()[:3000]
+    prompt = PROMPT.format(company=_clean_line(form.company, 200), website=_clean_line(form.website, 200) or "(not given)",
+                           kind=TYPES[form.proposal_type], notes=notes or "(none)")
     raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
     data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    subject = _clean_line(str(data.get("subject", "")), 200)
-    body = str(data.get("body", "")).replace("\r\n", "\n").strip()
-    if not subject or not body:
-        raise ValueError("the AI's answer had no subject or no text")
-    return {"subject": subject, "body": body}
+    why = _clean_line(str(data.get("why", "")), 400)
+    uses = [_clean_line(str(u), 160) for u in data.get("uses") or [] if str(u).strip()][:4]
+    if not why or len(uses) < 3:
+        raise ValueError("the AI's answer had no reason for writing or fewer than 3 uses")
+    own_name = bool(data.get("own_sender_name")) or bool(OWN_NAME.search(notes))
+    unlikely = bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))
+    slots = slots_for(form.to)
+    return {**compose(form, why, uses, own_name, unlikely, slots), "slots": list(slots)}
 
 
 # ---------------------------------------------------------------- the email
@@ -166,8 +261,8 @@ def sender_of(user):
 
 
 def signature(user):
-    """The sender's own name, the company, their phone (SENDER_PHONE if they have none) and their email."""
-    lines = [user["name"], config.COMPANY]
+    """The sender's own name, their phone (SENDER_PHONE if they have none) and their email."""
+    lines = [user["name"]]
     phone = (user.get("phone") or "").strip() or (config.SENDER_PHONE or "").strip()
     if phone:
         lines.append(phone)
@@ -349,7 +444,7 @@ class ProposalForm(BaseModel):
 class ProposalIn(ProposalForm):
     subject: str
     body: str
-    attach_profile: bool = False
+    attach_profile: Optional[bool] = None   # None: attach the company profile PDF when there is one
 
 
 def _check_form(form):
@@ -378,7 +473,7 @@ def setup(user=Depends(crm.current_user)):
     import sender
     pdf = sender.attachment()
     try:
-        numbers, facts_problem = sorted(fact_numbers()), None
+        numbers, facts_problem = sorted(known_numbers()), None
     except Exception as e:
         numbers, facts_problem = [], f"company_facts.yaml couldn't be read ({type(e).__name__})."
     return {"types": TYPES, "from": from_header, "reply_to": reply_to, "own_mailbox": bool(mailbox),
@@ -395,9 +490,9 @@ def make_draft(form: ProposalForm, user=Depends(crm.current_user)):
     except Exception as e:
         raise HTTPException(502, f"The draft couldn't be written ({type(e).__name__}: {str(e)[:200]}). "
                                  "Try again, or write it yourself.")
-    known = fact_numbers()
+    known = known_numbers(out["slots"])
     return {**out, "unknown_numbers": unknown_numbers(out["subject"] + "\n" + out["body"], known),
-            "warnings": warnings_for(out["subject"], out["body"], known)}
+            "warnings": warnings_for(out["subject"], out["body"], known), "known_numbers": sorted(known)}
 
 
 @router.post("/api/crm/proposals")
@@ -413,9 +508,9 @@ def send_proposal(body: ProposalIn, user=Depends(crm.current_user)):
     if len(text) > 20000:
         raise HTTPException(400, "That proposal is too long.")
     pdf = None
-    if body.attach_profile:
+    if body.attach_profile is not False:   # attached by default
         pdf = profile_pdf()
-        if not pdf:
+        if not pdf and body.attach_profile:
             raise HTTPException(400, "No company profile PDF is set up. An admin can add one in Email templates.")
     with crm.conn() as c:
         check_lead(c, match_lead(c, to, user), to, user)

@@ -1617,7 +1617,7 @@ async function loadProposal() {
     + (s.dry_run ? ` <b>Test mode:</b> it will be saved here but not sent.` : "")
     + (s.facts_problem ? `<br><span class="note-err">${esc(s.facts_problem)}</span>` : "");
   $("p-attach").disabled = !s.attachment;
-  if (!s.attachment) $("p-attach").checked = false;
+  if (!prop.attachTouched) $("p-attach").checked = !!s.attachment;   // the company profile goes with it by default
   $("p-attach-label").textContent = s.attachment ? `Attach the company profile (${s.attachment})` : "No company profile PDF is set up (an admin can add one in Email templates)";
   propCheck();
 }
@@ -1648,6 +1648,7 @@ function propCheck() {
   return unknown;
 }
 $("p-subject").addEventListener("input", propCheck);
+$("p-attach").addEventListener("change", () => { prop.attachTouched = true; });
 $("p-body").addEventListener("input", propCheck);
 $("p-draft").onclick = async () => {
   const form = propForm(), msg = $("p-draft-msg");
@@ -1657,6 +1658,7 @@ $("p-draft").onclick = async () => {
   try {
     const d = await act(() => api("/api/crm/proposals/draft", { method: "POST", body: form }));
     $("p-subject").value = d.subject; $("p-body").value = d.body;
+    prop.setup.fact_numbers = d.known_numbers || prop.setup.fact_numbers;   // the meeting times offered aren't flagged
     msg.className = "note-ok"; msg.textContent = "Drafted. Read it through and change anything before you send it.";
     propCheck();
   } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
@@ -1678,7 +1680,7 @@ $("p-send").onclick = async () => {
     const r = await act(() => api("/api/crm/proposals", { method: "POST", body }));
     msg.textContent = "";
     toast(r.status === "dry_run" ? "Saved in test mode, not sent." : `Proposal sent to ${r.to}.`);
-    $("f-prop").reset(); $("p-subject").value = ""; $("p-body").value = ""; $("p-attach").checked = false; $("p-draft-msg").textContent = "";
+    $("f-prop").reset(); $("p-subject").value = ""; $("p-body").value = ""; $("p-attach").checked = !!prop.setup?.attachment; prop.attachTouched = false; $("p-draft-msg").textContent = "";
     propCheck();
     state.sel = r.lead_id; go("mine", { keepSel: true });
   } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
