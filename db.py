@@ -5,6 +5,7 @@ SQL in this project is written once, in SQLite's style, and runs on both. On Pos
 connection (Postgres below) rewrites ? placeholders, SQLite's time functions and the few
 schema words that differ. Dates and times are kept as UTC text, "YYYY-MM-DD HH:MM:SS", on both.
 """
+import contextvars
 import csv
 import json
 import re
@@ -478,9 +479,15 @@ def init():
         for lead in c.execute("SELECT email, status FROM leads WHERE status IN ('bounced','unsubscribed')").fetchall():
             _suppress(c, lead["email"], lead["status"])
 
+# "{admin} acting as {user}" while an admin acts as a sales user in the CRM (crm.py), else None:
+# set for that one web request, and added to every lead history row it writes
+ACTING = contextvars.ContextVar("acting", default=None)
+
 def log_event(c, lead_id, event_type, **detail):
     """Add a row to lead_events on connection c. Empty details are left out."""
     detail = {k: v for k, v in detail.items() if v is not None}
+    if ACTING.get():
+        detail["acting"] = ACTING.get()
     c.execute("INSERT INTO lead_events (lead_id, event_type, detail) VALUES (?,?,?)",
               (lead_id, event_type, json.dumps(detail, ensure_ascii=False) if detail else None))
 

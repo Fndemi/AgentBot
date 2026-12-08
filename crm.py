@@ -195,6 +195,11 @@ def ensure_schema():
             c.execute("ALTER TABLE leads ADD COLUMN claimed_by INTEGER")
         if "claimed_at" not in lc:
             c.execute("ALTER TABLE leads ADD COLUMN claimed_at TEXT")
+        sc = _cols(c, "sessions")
+        if "acting_as" not in sc:   # Act as: the sales user an admin's session is acting as, and until when
+            c.execute("ALTER TABLE sessions ADD COLUMN acting_as INTEGER")
+        if "acting_until" not in sc:
+            c.execute("ALTER TABLE sessions ADD COLUMN acting_until TEXT")
         if "handled" not in _cols(c, "replies"):
             c.execute("ALTER TABLE replies ADD COLUMN handled INTEGER DEFAULT 0")
         # Every reply but a bounce now needs someone to read it. Replies an older version marked
@@ -231,6 +236,13 @@ def screen_text(text):
 
 
 def log_event(c, lead_id, user_id, action, detail=""):
+    """A row in the CRM event log. While an admin acts as someone (Act as), it says so, and the
+    lead's own history gets the same action too."""
+    acting = db.ACTING.get()
+    if acting:
+        detail = f"{detail} ({acting})" if detail else acting
+        if lead_id is not None:
+            db.log_event(c, lead_id, "crm_" + action, detail=detail)
     c.execute("INSERT INTO crm_events (lead_id, user_id, action, detail) VALUES (?,?,?,?)",
               (lead_id, user_id, action, detail))
 
@@ -275,20 +287,54 @@ def new_session(c, user_id: int) -> str:
     return token
 
 
+USER_COLS = "u.id, u.name, u.email, u.phone, u.role, u.must_change, u.active"
+ACT_MINUTES = 60   # an Act as session ends by itself after this long
+
+
 def user_from_token(token):
+    """The signed-in user. While an admin acts as a sales user (Act as), the user is that
+    sales user, with "actor" (the admin: id, name, email) and "acting_until"; the act-as
+    session ends here once its time is up, or if the sales user is switched off or made admin."""
     if not token:
         return None
+    th = _token_hash(token)
     with conn() as c:
-        row = c.execute("""SELECT u.id, u.name, u.email, u.phone, u.role, u.must_change, u.active
+        row = c.execute(f"""SELECT {USER_COLS}, s.acting_as, s.acting_until
                            FROM sessions s JOIN users u ON u.id = s.user_id
                            WHERE s.token_hash = ? AND s.expires_at > ?""",
-                        (_token_hash(token), now_utc())).fetchone()
-    if not row or not row["active"]:
-        return None
-    u = dict(row)
-    u["must_change"] = bool(u["must_change"])
-    u.pop("active", None)
-    return u
+                        (th, now_utc())).fetchone()
+        if not row or not row["active"]:
+            return None
+        u = dict(row)
+        acting_as, until = u.pop("acting_as"), u.pop("acting_until")
+        u["must_change"] = bool(u["must_change"])
+        u.pop("active", None)
+        if not acting_as:
+            return u
+        target = c.execute(f"SELECT {USER_COLS} FROM users u WHERE u.id = ?", (acting_as,)).fetchone()
+        why = ("after 60 minutes" if (until or "") <= now_utc() else
+               None if target and target["active"] and target["role"] == "sales" and u["role"] == "admin"
+               else "the user can no longer be acted as")
+        if why:
+            _end_acting(c, th, u, target, why)
+            return u
+        t = dict(target)
+        t.pop("active", None)
+        t["must_change"] = False   # their first sign-in is theirs: acting doesn't wait for it
+        t["actor"] = {"id": u["id"], "name": u["name"], "email": u["email"]}
+        t["acting_until"] = iso(until)
+        return t
+
+
+def acting_text(user):
+    return f"{user['actor']['name']} acting as {user['name']}" if user.get("actor") else None
+
+
+def _end_acting(c, token_hash, admin, target, why):
+    c.execute("UPDATE sessions SET acting_as = NULL, acting_until = NULL WHERE token_hash = ?", (token_hash,))
+    name = target["name"] if target else "a user"
+    c.execute("INSERT INTO crm_events (lead_id, user_id, action, detail) VALUES (?,?,?,?)",
+              (None, admin["id"], "act_as_ended", f"{admin['name']} stopped acting as {name} ({why}) at {now_utc()} UTC"))
 
 
 def set_cookie(resp, token):
@@ -325,6 +371,19 @@ def _safe_next(path):
     return path if path.startswith("/") and not path.startswith("//") else "/"
 
 
+# What an admin acting as a sales user can't do: change that user's password (their settings and
+# role are admin-only routes, which acting already closes: the session is the sales user's)
+ACTING_BLOCKED = {"/api/auth/password"}
+
+
+def _acting_banner(user):
+    """The red bar shown on every page while acting, with Stop (CRM page: static/crm.html)."""
+    return ("<div style='background:#B42318;color:#fff;font:600 13px system-ui;padding:8px 16px'>You are acting as "
+            + html.escape(user["name"]) + " · <button style='font:inherit;color:#fff;background:none;border:1px solid #fff;"
+            "border-radius:4px;cursor:pointer' onclick=\"fetch('/api/crm/act-as/stop',{method:'POST'})"
+            ".then(()=>location.href='/crm')\">Stop</button></div>")
+
+
 def install(app):
     """Protect every page and API route of the dashboard and add the CRM routes."""
     ensure_schema()
@@ -352,10 +411,17 @@ def install(app):
             if path.startswith("/api/"):
                 return JSONResponse({"detail": "Only an admin can see this."}, 403)
             return HTMLResponse("<!doctype html><meta charset='utf-8'><title>LeadBot</title>"
+                                + (_acting_banner(user) if user.get("actor") else "") +
                                 "<p style='font-family:system-ui;margin:40px'>Only an admin can see the dashboard. "
                                 "<a href='/crm'>Go to the CRM</a></p>", 403, headers={"Cache-Control": "no-store"})
+        if user.get("actor") and path in ACTING_BLOCKED:
+            return JSONResponse({"detail": "You can't change this while acting as someone. Stop acting first."}, 403)
         request.state.user = user
-        response = await call_next(request)
+        token = db.ACTING.set(acting_text(user))   # every log entry of this request says who really did it
+        try:
+            response = await call_next(request)
+        finally:
+            db.ACTING.reset(token)
         if not path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
@@ -440,7 +506,10 @@ def login(body: LoginIn, request: Request):
 def logout(request: Request):
     token = request.cookies.get(COOKIE)
     if token:
+        user = user_from_token(token)
         with conn() as c:
+            if user and user.get("actor"):
+                _end_acting(c, _token_hash(token), user["actor"], user, "at sign-out")
             c.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(COOKIE, path="/")
@@ -453,7 +522,38 @@ def me(user=Depends(current_user)):
     # admins see which of the sales mailboxes (CRM_MAILBOXES) the inbox check couldn't sign in to
     warnings = mailboxes.warnings() if user["role"] == "admin" else []
     return {"user": user, "dry_run": CRM_DRY_RUN, "from_email": CRM_FROM_EMAIL, "sender_name": sender_name(user),
-            "mailbox_warnings": [{"email": w["email"], "since": iso(w["since"])} for w in warnings]}
+            "mailbox_warnings": [{"email": w["email"], "since": iso(w["since"])} for w in warnings],
+            "acting": {"name": user["name"], "email": user["email"], "admin": user["actor"]["name"],
+                       "until": user["acting_until"]} if user.get("actor") else None}
+
+
+@router.post("/api/crm/act-as/{user_id:int}")
+def act_as(user_id: int, request: Request, admin=Depends(current_user)):
+    """An admin acts as an active sales user (never another admin) for ACT_MINUTES at most:
+    this session then sees and does everything as them."""
+    if admin["role"] != "admin" or admin.get("actor"):
+        raise HTTPException(403, "Only an admin can do that." if not admin.get("actor") else
+                                 "You are already acting as someone. Stop first.")
+    with conn() as c:
+        target = c.execute("SELECT id, name, role, active FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not target or not target["active"] or target["role"] != "sales":
+            raise HTTPException(400, "You can only act as an active sales user.")
+        until = (datetime.now(timezone.utc) + timedelta(minutes=ACT_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        c.execute("UPDATE sessions SET acting_as = ?, acting_until = ? WHERE token_hash = ?",
+                  (target["id"], until, _token_hash(request.cookies.get(COOKIE))))
+        c.execute("INSERT INTO crm_events (lead_id, user_id, action, detail) VALUES (?,?,?,?)",
+                  (None, admin["id"], "act_as_started",
+                   f"{admin['name']} acting as {target['name']} from {now_utc()} UTC until {until} UTC"))
+    return {"ok": True, "until": iso(until)}
+
+
+@router.post("/api/crm/act-as/stop")
+def stop_acting(request: Request, user=Depends(current_user)):
+    if not user.get("actor"):
+        return {"ok": True}
+    with conn() as c:
+        _end_acting(c, _token_hash(request.cookies.get(COOKIE)), user["actor"], user, "stopped")
+    return {"ok": True}
 
 
 @router.post("/api/auth/password")
@@ -793,6 +893,8 @@ def add_note(lead_id: int, body: NoteIn, user=Depends(current_user)):
     with conn() as c:
         _lead_or_404(c, lead_id, user)
         c.execute("INSERT INTO crm_notes (lead_id, user_id, body) VALUES (?,?,?)", (lead_id, user["id"], text))
+        if user.get("actor"):   # notes are logged only when someone acts as their writer
+            log_event(c, lead_id, user["id"], "note_added")
     return {"ok": True}
 
 
