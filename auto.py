@@ -138,18 +138,32 @@ def top_up(now):
     """Send again if today's send has run, fewer than DAILY_LIMIT have gone out, it is before
     SEND_UNTIL and there is something to send. Quiet otherwise: no log line, and no repeat
     of the morning's alert while sending is paused (bounce brake) or refused (a missing
-    fact in .env). Returns True if it sent."""
+    fact in .env). Returns True if it sent.
+
+    The checks run outside step(), so an error in one of them (the database unreachable, a
+    lead's plan failing) is caught here: it is logged, nothing is sent, and the bot goes on to
+    the inbox check instead of stopping."""
     if now.weekday() >= 5 or not RUN_HOUR <= now.hour < SEND_UNTIL:
         return False
+    try:
+        if not _top_up_due(now):
+            return False
+    except Exception as e:
+        log(f"send (top-up): FAILED to check whether to send - {e}")
+        return False
+    return step("send (top-up)", _send)
+
+
+def _top_up_due(now):
+    """Whether top_up should send now (inside sending hours already checked)."""
     if not db.daily_steps(now.date().isoformat()).get("send", {}).get("tries"):
         return False   # the morning send comes first
     if db.sent_today() >= config.DAILY_LIMIT:
         return False
     import rotation
     import sender
-    if sender.bounce_gate() or rotation.refusal() or not sender.plan(dry_run=True, quiet=True):
-        return False
-    return step("send (top-up)", _send)
+    return not (sender.bounce_gate() or rotation.refusal()
+                or not sender.plan(dry_run=True, quiet=True))
 
 
 def between_checks():

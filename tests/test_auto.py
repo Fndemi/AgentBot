@@ -146,6 +146,18 @@ def test_no_top_up_with_nothing_to_send_or_sending_paused(topping, monkeypatch):
     assert calls == []
 
 
+@pytest.mark.parametrize("broken", ["plan", "bounce_gate", "sent_today"])
+def test_a_failing_top_up_check_is_logged_and_does_not_stop_the_bot(topping, monkeypatch, capsys, broken):
+    calls, _, _ = topping
+
+    def boom(*a, **k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(db if broken == "sent_today" else sender, broken, boom)
+    assert not auto.top_up(at(11))
+    assert calls == []
+    assert "send (top-up): FAILED to check whether to send - database is locked" in capsys.readouterr().out
+
+
 # --- Between inbox checks ---
 
 def test_between_checks_takes_one_small_step_of_each(steps, monkeypatch):
