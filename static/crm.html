@@ -1505,7 +1505,7 @@ async function loadTeam() {
         : '<span class="chip">Switched off</span>'}${u.active && u.must_change ? ' <span class="chip warn plain">Hasn\'t signed in yet</span>' : ""}</td>
       <td class="tnum">${u.open_leads}</td><td class="tnum">${u.replies_sent}</td>
       <td class="muted">${u.last_login ? esc(when(u.last_login)) : "Never"}</td>
-      <td><div class="acts">${u.id === state.me.id ? "" : `<button class="btn sm" data-u="reset">Reset password</button>
+      <td><div class="acts"><button class="btn sm" data-u="email">Change email</button>${u.id === state.me.id ? "" : `<button class="btn sm" data-u="reset">Reset password</button>
         ${u.active && u.role === "sales" ? `<button class="btn sm" data-u="act" title="See and do everything as ${esc(u.name)} for up to 60 minutes">Act as</button>` : ""}
         ${u.active ? `<button class="btn sm danger" data-u="off">Switch off</button>` : `<button class="btn sm" data-u="on">Switch on</button>`}`}</div></td>
     </tr>`).join("");
@@ -1513,6 +1513,16 @@ async function loadTeam() {
 $("people").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-u]"); if (!b) return;
   const tr = b.closest("tr"), id = +tr.dataset.id, u = state.users.find(x => x.id === id);
+  if (b.dataset.u === "email") {
+    const next = (prompt(`New sign-in email for ${u.name} (now ${u.email}). They keep their leads, history and password, and are signed out so they sign in with the new one.`, u.email) || "").trim();
+    if (!next || next.toLowerCase() === u.email.toLowerCase()) return;
+    try {
+      const r = await act(() => api(`/api/crm/users/${id}`, { method: "POST", body: { email: next } }), `${u.name}'s email is now ${next}.`);
+      if (r.reminder) { const el = $("reset-secret"); el.hidden = false; el.innerHTML = `<b>Reminder</b><span>${esc(r.reminder)}</span>`; }
+      if (id === state.me.id) { location.replace("/login"); return; }   // you were signed out too
+    } catch (err) {}
+    loadTeam(); return;
+  }
   if (b.dataset.u === "act") {
     if (!confirm(`Act as ${u.name}? For up to 60 minutes you'll see and do everything as them: their leads, claims, replies and proposals from their mailbox. Everything you do is logged as you acting as them.`)) return;
     try { await act(() => api(`/api/crm/act-as/${id}`, { method: "POST" })); location.hash = "#open"; location.reload(); } catch (err) {}

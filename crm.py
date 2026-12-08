@@ -1480,6 +1480,7 @@ class EditUserIn(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
     temp_password: Optional[str] = None
+    email: Optional[str] = None
 
 
 @router.get("/api/crm/users")
@@ -1555,6 +1556,18 @@ def edit_user(user_id: int, body: EditUserIn, admin=Depends(admin_only)):
                 c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 c.execute("UPDATE leads SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? "
                           "AND status NOT IN ('client','lost')", (user_id,))
+        reminder = None
+        new_email = _clean_email(body.email) if body.email is not None else None
+        if new_email and new_email != target["email"].lower():
+            # same account (id, leads, claims, history), new sign-in address, same password
+            if c.execute("SELECT 1 FROM users WHERE lower(email) = ? AND id != ?", (new_email, user_id)).fetchone():
+                raise HTTPException(409, "Someone else already has an account with that email.")
+            c.execute("UPDATE users SET email = ? WHERE id = ?", (new_email, user_id))
+            c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))   # they sign in again with the new email
+            log_event(c, None, admin["id"], "email_changed",
+                      f"{target['email']} → {new_email} (user {user_id}) by {admin['name']}")
+            reminder = (f"Update CRM_MAILBOXES in the hosting panel: change {target['email']} to {new_email}, "
+                        "or their proposals won't go from their own mailbox and replies to them won't be read there.")
         if body.temp_password:
             problem = password_problem(body.temp_password)
             if problem:
@@ -1563,7 +1576,7 @@ def edit_user(user_id: int, body: EditUserIn, admin=Depends(admin_only)):
                       (hash_password(body.temp_password), user_id))
             c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         log_event(c, None, admin["id"], "user_updated", target["email"])
-    return {"ok": True}
+    return {"ok": True, "reminder": reminder}
 
 
 # ---------------------------------------------------------------- email templates (admin)
