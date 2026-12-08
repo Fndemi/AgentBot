@@ -370,6 +370,15 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
 .secret { margin: 0 16px 16px; padding: 12px 14px; border-radius: 8px; background: var(--primary-soft); border: 1px solid var(--primary-line); font-size: 13px; display: grid; gap: 6px; }
 .secret code { font-family: var(--mono); font-size: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; justify-self: start; user-select: all; }
 
+/* new proposal */
+.p-from { font-size: 12.5px; color: var(--fg-2); line-height: 1.5; }
+.p-from b { color: var(--fg); font-weight: 500; }
+.p-check { display: grid; gap: 8px; font-size: 12.5px; }
+.p-preview { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 7px;
+  background: var(--muted); font-size: 13px; line-height: 1.55; max-height: 320px; overflow: auto; }
+.p-preview mark { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 2px; font-weight: 600; }
+.formgrid label.p-attach { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+
 .toast { position: fixed; right: 24px; bottom: 24px; z-index: 60; background: var(--fg); color: var(--bg);
   padding: 9px 14px; border-radius: 8px; font-size: 13px; box-shadow: var(--shadow-pop); max-width: calc(100vw - 32px); }
 .toast.err { background: var(--neg); color: #FFFFFF; }
@@ -465,6 +474,7 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
       <button class="navlink" data-go="mine"><svg class="i"><use href="#i-user"/></svg>My leads<span class="badge soft" id="nb-mine" hidden></span></button>
       <button class="navlink" data-go="closed"><svg class="i"><use href="#i-archive"/></svg>Won and lost</button>
       <button class="navlink" data-go="orgs"><svg class="i"><use href="#i-building"/></svg>Organisations</button>
+      <button class="navlink" data-go="proposal"><svg class="i"><use href="#i-note"/></svg>New proposal</button>
     </nav>
   </div>
   <div>
@@ -498,7 +508,8 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
         <button class="btn sm" id="refresh"><svg class="i"><use href="#i-refresh"/></svg>Refresh</button>
       </div>
     </header>
-    <div class="drybar" id="drybar" hidden>Test mode is on (CRM_DRY_RUN=true). Replies are saved here but not emailed to anyone.</div>
+    <div class="drybar" id="drybar" hidden>Test mode is on (CRM_DRY_RUN=true). Replies and proposals are saved here but not emailed to anyone.</div>
+    <div class="drybar" id="mailbar" role="alert" hidden></div>
 
     <div class="view" id="v-leads">
       <header class="hello" id="hello" hidden><p class="date" id="hello-date"></p><h1 id="hello-text"></h1></header>
@@ -610,6 +621,40 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
       </div>
     </div>
 
+    <div class="view" id="v-proposal" hidden>
+      <div class="page" style="max-width:860px">
+        <div><h1>New proposal</h1><p class="lead">A short proposal email to one organisation. Draft writes it from this form and
+          company_facts.yaml only. Check it, change anything you like, and press Send: nothing goes out before that.</p></div>
+        <div class="panel">
+          <h3>The organisation</h3>
+          <form id="f-prop" novalidate>
+            <div class="formgrid">
+              <label>Recipient email <input class="input" name="to" type="email" required autocomplete="off" placeholder="jane@acme.co.ke"></label>
+              <label>Contact name <input class="input" name="contact_name" autocomplete="off" placeholder="Jane Wanjiru"></label>
+              <label>Company <input class="input" name="company" required autocomplete="off"></label>
+              <label><span>Website <span class="hint">(optional)</span></span><input class="input" name="website" autocomplete="off" placeholder="acme.co.ke"></label>
+              <label class="full">Proposal type <select class="select" name="proposal_type" id="p-type"></select></label>
+              <label class="full"><span>About the company and what it needs <span class="hint">· the draft uses only what you write here and the facts file</span></span>
+                <textarea class="textarea" name="notes" rows="4" placeholder="e.g. A SACCO with about 3,000 members. Wants to send loan reminders and statements by SMS."></textarea></label>
+            </div>
+            <div class="formfoot"><button class="btn" type="button" id="p-draft">Draft</button><span id="p-draft-msg"></span></div>
+          </form>
+        </div>
+        <div class="panel">
+          <h3>The email</h3>
+          <div class="formgrid">
+            <p class="full p-from" id="p-from"></p>
+            <label class="full">Subject <input class="input" id="p-subject" autocomplete="off"></label>
+            <label class="full"><span>Text <span class="hint">· your name and signature are added below it</span></span>
+              <textarea class="textarea" id="p-body" rows="14"></textarea></label>
+            <div class="full p-check" id="p-check" aria-live="polite"></div>
+            <label class="full p-attach"><input type="checkbox" id="p-attach"><span id="p-attach-label"></span></label>
+          </div>
+          <div class="formfoot"><button class="btn primary" type="button" id="p-send"><svg class="i"><use href="#i-send"/></svg>Send proposal</button><span id="p-send-msg"></span></div>
+        </div>
+      </div>
+    </div>
+
     <div class="view" id="v-account" hidden>
       <div class="page" style="max-width:640px">
         <div><h1>My account</h1><p class="lead" id="acct-lead"></p></div>
@@ -639,7 +684,7 @@ const initials = (n) => (n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map(
 const LABELS = { interested: ["Interested", "pos"], question: ["Question", "info"], needs_review: ["Needs review", "warn"],
   not_interested: ["Not interested", ""], out_of_office: ["Auto-reply", ""], unsubscribe: ["Unsubscribed", "neg"], bounce: ["Bounced", "neg"] };
 const STAGES = { replied: ["Replied", "pri"], meeting: ["Meeting set", "info"], client: ["Client", "pos"], lost: ["Lost", ""],
-  sent: ["Awaiting reply", ""], unsubscribed: ["Unsubscribed", "neg"], bounced: ["Bounced", "neg"], invalid: ["Invalid email", "neg"],
+  sent: ["Awaiting reply", ""], proposal_sent: ["Proposal sent", "info"], unsubscribed: ["Unsubscribed", "neg"], bounced: ["Bounced", "neg"], invalid: ["Invalid email", "neg"],
   new: ["Found", ""], verified: ["Ready to email", ""] };
 const scoreHTML = (v) => v == null || v === "" ? "" : `<span class="score ${+v >= 80 ? "hi" : ""}" title="Score">${Math.round(+v)}</span>`;
 const chip = (map, k) => { const [t, c] = map[k] || [k || "—", ""]; return `<span class="chip ${c}">${esc(t)}</span>`; };
@@ -693,7 +738,7 @@ $("theme").onclick = () => {
 
 /* ---------------- navigation ---------------- */
 const TITLES = { open: "Open leads", mine: "My leads", closed: "Won and lost", orgs: "Organisations", report: "What's working",
-                 team: "Team", templates: "Email templates", account: "My account" };
+                 team: "Team", templates: "Email templates", account: "My account", proposal: "New proposal" };
 function go(view, opts = {}) {
   if (["team", "report", "templates"].includes(view) && state.me?.role !== "admin") view = "open";
   if (state.view === "templates" && view !== "templates" && tplDirty() && !confirm("Your template changes aren't saved. Leave them?")) return;
@@ -701,7 +746,7 @@ function go(view, opts = {}) {
   if (opts.filter) state.filter = opts.filter;  // a summary card picks the list it shows
   $("v-leads").hidden = !LIST_VIEWS.includes(view);
   $("v-team").hidden = view !== "team"; $("v-account").hidden = view !== "account"; $("v-report").hidden = view !== "report";
-  $("v-templates").hidden = view !== "templates";
+  $("v-templates").hidden = view !== "templates"; $("v-proposal").hidden = view !== "proposal";
   document.querySelectorAll("[data-go]").forEach(b => b.dataset.go === view ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
   $("crumb").textContent = TITLES[view];
   $("subtabs").hidden = view !== "open";
@@ -712,6 +757,7 @@ function go(view, opts = {}) {
   if (view === "team") loadTeam();
   if (view === "report") loadReport();
   if (view === "templates") loadTemplates();
+  if (view === "proposal") loadProposal();
   if (view === "account") $("acct-lead").textContent = `${state.me.name} · ${state.me.email} · ${state.me.role === "admin" ? "Admin" : "Sales"}`;
   if (!$("v-leads").hidden) { if (!opts.keepSel) { state.sel = null; state.detail = null; } loadLeads(); }
 }
@@ -1529,6 +1575,94 @@ $("f-pw").addEventListener("submit", async (e) => {
   } catch (err) { msg.textContent = err.message; }
 });
 
+/* ---------------- new proposal ---------------- */
+const prop = { setup: null };
+const NUM_RE = /\d+(?:[.,]\d+)*/g;
+const OFFER_RE = /\b(discount(?:ed|s)?|promo(?:tion)?|special offer|limited[- ]time|% off)\b/gi;
+const normNum = (n) => /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(n) ? n.replace(/,/g, "") : n;
+function propForm() {
+  const f = new FormData($("f-prop")), o = {};
+  for (const k of ["to", "contact_name", "company", "website", "proposal_type", "notes"]) o[k] = String(f.get(k) || "").trim();
+  return o;
+}
+async function loadProposal() {
+  try { prop.setup = await api("/api/crm/proposals/setup"); } catch (e) { toast(e.message, true); return; }
+  const s = prop.setup, sel = $("p-type");
+  if (!sel.options.length) sel.innerHTML = Object.entries(s.types).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+  $("p-from").innerHTML = (s.own_mailbox ? `Goes out from your own mailbox: <b>${esc(s.from)}</b>.`
+      : `Goes out from <b>${esc(s.from)}</b>, and replies come to you at <b>${esc(s.reply_to)}</b> (your address isn't in CRM_MAILBOXES).`)
+    + (s.cc ? ` Copy (Cc) to <b>${esc(s.cc)}</b>.` : "")
+    + (s.dry_run ? ` <b>Test mode:</b> it will be saved here but not sent.` : "")
+    + (s.facts_problem ? `<br><span class="note-err">${esc(s.facts_problem)}</span>` : "");
+  $("p-attach").disabled = !s.attachment;
+  if (!s.attachment) $("p-attach").checked = false;
+  $("p-attach-label").textContent = s.attachment ? `Attach the company profile (${s.attachment})` : "No company profile PDF is set up (an admin can add one in Email templates)";
+  propCheck();
+}
+// The text with every number not in company_facts.yaml marked; fills `unknown` with them
+function markNums(text, known, unknown) {
+  let out = "", last = 0;
+  for (const m of text.matchAll(NUM_RE)) {
+    out += esc(text.slice(last, m.index));
+    const n = normNum(m[0]);
+    if (known.has(n)) out += esc(m[0]);
+    else { out += `<mark title="Not in company_facts.yaml">${esc(m[0])}</mark>`; if (!unknown.includes(n)) unknown.push(n); }
+    last = m.index + m[0].length;
+  }
+  return out + esc(text.slice(last));
+}
+function propCheck() {
+  const subj = $("p-subject").value, body = $("p-body").value, unknown = [];
+  if (!subj.trim() && !body.trim()) { $("p-check").innerHTML = ""; return unknown; }
+  const known = new Set(prop.setup?.fact_numbers || []);
+  const preview = `<b>${markNums(subj, known, unknown)}</b>\n\n${markNums(body, known, unknown)}`;
+  const offers = [...new Set([...(subj + "\n" + body).matchAll(OFFER_RE)].map(m => m[0].toLowerCase()))];
+  $("p-check").innerHTML = (unknown.length
+      ? `<p class="note-err">Check the highlighted numbers: ${unknown.map(esc).join(", ")} ${unknown.length > 1 ? "aren't" : "isn't"} in company_facts.yaml.</p>`
+      : `<p class="note-ok">Every number is in company_facts.yaml.</p>`)
+    + (offers.length ? `<p class="note-err">company_facts.yaml makes no such offer: ${offers.map(w => `"${esc(w)}"`).join(", ")}.</p>` : "")
+    + `<div class="p-preview" aria-label="Preview with numbers to check highlighted">${preview}</div>`;
+  prop.unknown = unknown; prop.offers = offers;
+  return unknown;
+}
+$("p-subject").addEventListener("input", propCheck);
+$("p-body").addEventListener("input", propCheck);
+$("p-draft").onclick = async () => {
+  const form = propForm(), msg = $("p-draft-msg");
+  if (!form.to || !form.company) { msg.className = "note-err"; msg.textContent = "Enter the recipient's email and the company first."; return; }
+  if (($("p-subject").value.trim() || $("p-body").value.trim()) && !confirm("Replace the subject and text you have with a new draft?")) return;
+  $("p-draft").disabled = true; msg.className = "hint"; msg.textContent = "Writing a draft…";
+  try {
+    const d = await act(() => api("/api/crm/proposals/draft", { method: "POST", body: form }));
+    $("p-subject").value = d.subject; $("p-body").value = d.body;
+    msg.className = "note-ok"; msg.textContent = "Drafted. Read it through and change anything before you send it.";
+    propCheck();
+  } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
+  finally { $("p-draft").disabled = false; }
+};
+$("p-send").onclick = async () => {
+  const form = propForm(), msg = $("p-send-msg");
+  const body = { ...form, subject: $("p-subject").value.trim(), body: $("p-body").value.trim(), attach_profile: $("p-attach").checked };
+  if (!form.to || !form.company || !body.subject || !body.body) {
+    msg.className = "note-err"; msg.textContent = "The recipient, company, subject and text are all needed."; return;
+  }
+  const unknown = propCheck(), extra = [];
+  if (unknown.length) extra.push(`These numbers aren't in company_facts.yaml: ${unknown.join(", ")}.`);
+  if ((prop.offers || []).length) extra.push(`It mentions an offer the facts file doesn't make: ${prop.offers.join(", ")}.`);
+  const test = prop.setup?.dry_run ? " (test mode: saved, not sent)" : "";
+  if (!confirm(`Send this proposal to ${form.to}${test}?${extra.length ? "\n\n" + extra.join("\n") : ""}`)) return;
+  $("p-send").disabled = true; msg.className = "hint"; msg.textContent = "Sending…";
+  try {
+    const r = await act(() => api("/api/crm/proposals", { method: "POST", body }));
+    msg.textContent = "";
+    toast(r.status === "dry_run" ? "Saved in test mode, not sent." : `Proposal sent to ${r.to}.`);
+    $("f-prop").reset(); $("p-subject").value = ""; $("p-body").value = ""; $("p-attach").checked = false; $("p-draft-msg").textContent = "";
+    propCheck();
+    state.sel = r.lead_id; go("mine", { keepSel: true });
+  } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
+  finally { $("p-send").disabled = false; }
+};
+
 /* ---------------- start ---------------- */
 async function refreshAll(manual) {
   if (state.me) greet();  // morning, afternoon, evening
@@ -1552,6 +1686,10 @@ async function start() {
   $("me-role").textContent = me.user.role === "admin" ? "Admin" : "Sales";
   $("nav-team").hidden = $("nav-dash").hidden = $("nav-report").hidden = $("nav-templates").hidden = me.user.role !== "admin";
   $("drybar").hidden = !me.dry_run;
+  const mw = me.mailbox_warnings || [];  // admins only: sales mailboxes the inbox check couldn't sign in to
+  $("mailbar").hidden = !mw.length;
+  $("mailbar").textContent = mw.length ? `LeadBot couldn't sign in to ${mw.map(w => w.email + (w.since ? " (since " + fullWhen(w.since) + ")" : "")).join(", ")}, `
+    + "so replies to proposals sent from there aren't being read. Check the password in CRM_MAILBOXES in .env and restart." : "";
   greet();
   await loadUsers();
   const [v, sel] = location.hash.slice(1).split("/");

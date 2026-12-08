@@ -88,6 +88,25 @@ def same_mailbox_and_sender(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def crm_email_settings(monkeypatch):
+    """The CRM's Cc and links the same whatever .env says, no sales mailboxes unless a test
+    adds them (CRM_MAILBOXES), and forwards of replies kept in a list instead of being sent."""
+    monkeypatch.delenv("CRM_MAILBOXES", raising=False)
+    monkeypatch.setattr(config, "CRM_CC_EMAIL", "sales@talksasa.com")
+    monkeypatch.setattr(config, "CRM_DRY_RUN", False)
+    monkeypatch.setattr(config, "CRM_URL", "https://crm.example")
+    sent = []
+    monkeypatch.setattr(inbox, "deliver_forward", sent.append)
+    return sent
+
+
+@pytest.fixture
+def forwards(crm_email_settings):
+    """Every reply forward sent to CRM_CC_EMAIL."""
+    return crm_email_settings
+
+
+@pytest.fixture(autouse=True)
 def template_facts(monkeypatch):
     """The facts the A/B/C templates quote, the phone in their signature and the meeting
     times, the same whatever .env says. No booking link unless a test sets one."""

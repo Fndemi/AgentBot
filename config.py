@@ -107,3 +107,13 @@ GROUP_FROM_NAME = env("GROUP_FROM_NAME", "Mary from TalkSasa")
 GROUP_FROM_EMAIL = env("GROUP_FROM_EMAIL", FROM_EMAIL or "")
 # A campaign's entry gets its one follow-up this many working days after its first email
 GROUP_FOLLOWUP_AFTER_DAYS = int(env("GROUP_FOLLOWUP_AFTER_DAYS", "4"))
+
+# CRM email (crm.py, proposals.py). CRM_CC_EMAIL gets a copy (Cc) of every proposal and every
+# email sent from the CRM, and the forward of each genuine reply to the bot's own emails
+# (inbox.py). Empty = no Cc and no forwards. CRM_DRY_RUN=true records CRM emails, proposals
+# and forwards but sends none of them. CRM_URL is the CRM's address, for the link in forwards.
+CRM_CC_EMAIL = env("CRM_CC_EMAIL", "sales@talksasa.com").strip()
+CRM_DRY_RUN = env("CRM_DRY_RUN", "false").strip().lower() in ("1", "true", "yes", "on")
+CRM_URL = env("CRM_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+# CRM_MAILBOXES (email:password pairs) is deliberately not read here: mailboxes.py reads it
+# from the environment each time it is needed, so the passwords are never kept in settings.

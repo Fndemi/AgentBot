@@ -1,19 +1,27 @@
-"""Polls the inbox, matches replies to leads, classifies them and alerts you."""
+"""Polls the inbox, matches replies to leads, classifies them and alerts you.
+
+Also (see check_sales_mailboxes and send_forwards): reads the sales team's own mailboxes
+(CRM_MAILBOXES) for replies from the leads each person wrote to from the CRM, and forwards each
+genuine reply to the bot's own emails once to CRM_CC_EMAIL."""
 import email
+import email.policy
 import html as html_lib
 import imaplib
 import re
+import smtplib
 import time
 from datetime import date, datetime, timedelta
 from email.errors import HeaderParseError
 from email.header import decode_header, make_header
-from email.utils import parseaddr
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from pathlib import Path
 
 import bounces
 import classifier
 import config
 import db
+import mailboxes
 import notify
 import ranking
 
@@ -103,15 +111,16 @@ def status_after(current, label):
       - out_of_office: no change; nobody has answered yet, so the lead still counts as
         waiting for a reply (and for a follow-up)
       - bounce: bounced, except for a lead already at meeting or client, or unsubscribed
-      - anything else: replied, but only from new, verified or sent, so a lead at meeting
-        or client never drops back to replied when it writes again"""
+      - anything else: replied, but only from new, verified, sent or proposal_sent (a
+        proposal from the CRM), so a lead at meeting or client never drops back to replied
+        when it writes again"""
     if label == "unsubscribe":
         return "unsubscribed"
     if label == "out_of_office":
         return None
     if label == "bounce":
         return None if current in ("meeting", "client", "unsubscribed") else "bounced"
-    return "replied" if current in ("new", "verified", "sent") else None
+    return "replied" if current in ("new", "verified", "sent", "proposal_sent") else None
 
 
 def send_alerts():
@@ -279,8 +288,17 @@ def check_once(catch_up=False):
     db.add_skipped(newly_skipped)
     db.unskip(caught)
     box.logout()
+    if not catch_up:
+        try:
+            handled += check_sales_mailboxes()
+        except CHECK_ERRORS as e:  # the database or the network: the next check tries again
+            print(f"  sales mailboxes not checked ({safe_error(e)})")
     # Heartbeat for the dashboard: when the inbox was last checked
     (Path(__file__).parent / "last_check.txt").write_text(datetime.now().isoformat(timespec="seconds"))
+    try:
+        send_forwards()
+    except CHECK_ERRORS as e:
+        print(f"  replies not forwarded ({safe_error(e)}); will try again next check")
     send_alerts()
     return handled
 
@@ -331,7 +349,8 @@ def check_message(box, uid, key, subjects, catch_up, newly_skipped):
         return None
 
     _, msg_data = box.uid("fetch", uid, "(BODY.PEEK[])")
-    msg = email.message_from_bytes(msg_data[0][1])
+    raw = msg_data[0][1]
+    msg = email.message_from_bytes(raw)
     subject = header_text(msg.get("Subject", ""))
     body = text_of(msg)
 
@@ -411,7 +430,287 @@ def check_message(box, uid, key, subjects, catch_up, newly_skipped):
         # Queued, then sent after the loop: a Telegram error can't stop the check
         db.queue_alert(reply_id, notify.alert_text(lead, sender, subject, label, result["summary"], body))
         box.uid("store", uid, "+FLAGS", "(\\Seen)")  # the alert is on its way
+    if lead and not catch_up and not bounce and genuine_reply(label, msg, subject, body) and answers_bot(lead, headers):
+        queue_forward(reply_id, lead, sender, subject, label, raw)  # sent after the loop, like the alerts
     print(f"  {label:15} {sender}  {result['summary']}")
+    return result
+
+
+# ---------------------------------------------------------------- forwarding the bot's replies
+
+# Acknowledgements a helpdesk sends by itself ("Ticket #48213: we have received your request").
+# Most also carry an auto-reply header (is_auto_reply); these words catch the ones that don't.
+HELPDESK = re.compile(
+    r"\bticket\s*(#|no\.?|number|id)?\s*:?\s*#?[A-Z]{0,6}-?\d{3,}\b"
+    r"|\b(case|request|incident|reference|ref)\s*(#|no\.|number|id)\s*:?\s*#?[A-Z]{0,6}-?\d{3,}\b"
+    r"|\b(we|i)\s+(have|'ve)\s+received\s+your\s+(e-?mail|message|request|enquiry|inquiry|ticket|query)"
+    r"|\b(your|this)\s+(request|ticket|enquiry|inquiry|case|query)\s+(has\s+been|was|is)\s+"
+    r"(received|logged|created|opened|assigned|registered)"
+    r"|\brequest\s+received\b"
+    r"|\bthank\s+you\s+for\s+contacting\s+(us|our\s+(support|help\s*desk|customer))"
+    r"|\b(do\s+not|don't|please\s+do\s+not)\s+reply\s+(to\s+)?this\s+(e-?mail|message|address)"
+    r"|\bthis\s+is\s+an\s+automated\s+(message|response|reply|e-?mail|notification)", re.I)
+NOT_GENUINE = {"bounce", "out_of_office", "unsubscribe"}
+FORWARD_TRIES = 5
+
+
+def is_helpdesk_ack(msg, subject, body):
+    """Whether this is a helpdesk's automatic acknowledgement rather than a person's reply."""
+    if any(msg.get(h) for h in ("X-Zendesk-From-Account-Id", "X-Freshdesk-API-Version", "X-Helpscout-Thread-Id",
+                                "X-OTRS-Loop", "X-osTicket-Mailer", "X-Jira-Fingerprint")):
+        return True
+    return bool(HELPDESK.search(subject or "") or HELPDESK.search((body or "")[:1500]))
+
+
+def genuine_reply(label, msg, subject, body):
+    """A person's reply: not a bounce, an auto-reply or out-of-office, an unsubscribe (or a
+    reply that only mentions unsubscribing), nor a helpdesk's acknowledgement."""
+    if label in NOT_GENUINE or is_auto_reply(msg, subject) or is_helpdesk_ack(msg, subject, body):
+        return False
+    return not classifier.quick_rules(f"Subject: {subject}\n\n{body}")
+
+
+def answers_bot(lead, headers):
+    """Whether a reply answers one of the bot's own emails (first emails, follow-ups and
+    campaign emails, all in the sent table) rather than an email someone sent from the CRM.
+    By its In-Reply-To/References when it has them; otherwise, a lead the bot emailed that
+    nobody has emailed from the CRM."""
+    ids = re.findall(r"<[^>]+>", f"{headers.get('In-Reply-To', '')} {headers.get('References', '')}")
+    if ids and db.lead_by_message_ids(ids):
+        return True
+    return not dict(lead).get("crm_emailed_at") and db.sent_count(lead["id"]) > 0
+
+
+def crm_link(lead_id):
+    return f"{config.CRM_URL}/crm#open/{lead_id}"
+
+
+def queue_forward(reply_id, lead, sender, subject, label, raw):
+    """Keep a genuine reply to forward once to CRM_CC_EMAIL. Nothing is kept when there is
+    no CRM_CC_EMAIL."""
+    if not (config.CRM_CC_EMAIL or "").strip():
+        return
+    lead = dict(lead)
+    note = (f"A reply to LeadBot's email, forwarded by LeadBot. The original message is attached.\n\n"
+            f"Label: {label.replace('_', ' ')}\n"
+            f"Company: {lead.get('company') or '(unknown)'}\n"
+            f"Niche: {lead.get('industry') or 'default'}\n"
+            f"From: {sender}\n"
+            f"Subject: {subject}\n"
+            f"Lead in the CRM: {crm_link(lead['id'])}")
+    with db.conn() as c:
+        c.execute("INSERT INTO reply_forwards (reply_id, lead_id, note, raw) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                  (reply_id, lead["id"], note, raw))
+
+
+def forward_message(row, reply):
+    """The forward: from the bot's own address to CRM_CC_EMAIL, the note at the top, the
+    reply's text below it and the reply itself attached as it arrived. No Cc."""
+    fwd = EmailMessage()
+    fwd["From"] = formataddr((config.FROM_NAME or "LeadBot", config.FROM_EMAIL))
+    fwd["To"] = config.CRM_CC_EMAIL
+    subject = (reply["subject"] or "").replace("\r", " ").replace("\n", " ")
+    fwd["Subject"] = ("Fwd: " + subject)[:200]
+    fwd["Date"] = formatdate(localtime=True)
+    fwd["Message-ID"] = make_msgid(domain=(config.FROM_EMAIL or "talksasa.co.ke").split("@")[-1])
+    fwd.set_content(f"{row['note']}\n\n---------- Their reply ----------\n{reply['body'] or ''}\n")
+    if row["raw"]:
+        original = email.message_from_bytes(bytes(row["raw"]), policy=email.policy.default)
+        fwd.add_attachment(original, filename="reply.eml")
+    return fwd
+
+
+def deliver_forward(msg):
+    """Send one forward through the bot's own mailbox (not counted toward any daily limit)."""
+    import sender
+    s = sender.connect()
+    try:
+        s.send_message(msg)
+    finally:
+        sender.close(s)
+
+
+def send_forwards():
+    """Forward the replies waiting to go, oldest first. With CRM_DRY_RUN they are marked
+    dry_run and not sent. One that fails is tried again at the next check, FORWARD_TRIES
+    times in all. Returns how many went (or would have, in test mode)."""
+    with db.conn() as c:
+        rows = c.execute("SELECT f.*, r.subject, r.body FROM reply_forwards f JOIN replies r ON r.id = f.reply_id"
+                         " WHERE f.status = 'pending' ORDER BY f.id").fetchall()
+    done = 0
+    for row in rows:
+        if not (config.CRM_CC_EMAIL or "").strip():
+            break
+        msg = forward_message(row, row)
+        status, error = ("dry_run" if config.CRM_DRY_RUN else "sent"), None
+        if not config.CRM_DRY_RUN:
+            try:
+                deliver_forward(msg)
+            except (smtplib.SMTPException, OSError) as e:
+                status, error = "pending", f"{type(e).__name__}: {str(e)[:200]}"
+        with db.conn() as c:
+            if status == "pending":
+                c.execute("UPDATE reply_forwards SET attempts = attempts + 1, last_error = ?,"
+                          " status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END WHERE id = ?",
+                          (error, FORWARD_TRIES, row["id"]))
+            else:
+                c.execute("UPDATE reply_forwards SET status = ?, sent_at = CURRENT_TIMESTAMP, raw = NULL,"
+                          " attempts = attempts + 1 WHERE id = ?", (status, row["id"]))
+                done += 1
+        if status == "pending":
+            print(f"  reply not forwarded ({error}); will try again next check")
+            break  # the mail server is down: the rest wait too
+    return done
+
+
+# ---------------------------------------------------------------- the sales team's mailboxes
+
+def safe_error(error):
+    """An error as text, with every CRM_MAILBOXES password taken out."""
+    text = f"{type(error).__name__}: {str(error)[:200]}"
+    for mailbox in mailboxes.all_mailboxes().values():
+        text = mailbox.scrub(text)
+    return text
+
+
+def sales_targets(mailbox_email):
+    """What the inbox check may read in this person's mailbox: the leads they sent a proposal
+    or a CRM email to, as ({address: lead_id}, {domain: lead_id}, IMAP SINCE date). Domains are
+    the leads' own and the recipients', never a free-mail one. None if there are none."""
+    try:
+        with db.conn() as c:
+            rows = c.execute("""SELECT m.lead_id, m.to_email, m.sent_at, l.email AS lead_email FROM crm_messages m
+                                JOIN users u ON u.id = m.user_id JOIN leads l ON l.id = m.lead_id
+                                WHERE lower(u.email) = ? AND m.status != 'failed' ORDER BY m.id""",
+                             (mailbox_email,)).fetchall()
+    except db.Error as e:  # the CRM has never run here: it has no tables yet
+        if "no such table" in str(e) or "does not exist" in str(e):
+            return None
+        raise
+    if not rows:
+        return None
+    addresses, domains = {}, {}
+    for r in rows:  # later rows win: a domain belongs to the lead written to most recently
+        for address in (r["to_email"], r["lead_email"]):
+            address = (address or "").strip().lower()
+            if "@" not in address:
+                continue
+            addresses[address] = r["lead_id"]
+            domain = address.rsplit("@", 1)[1]
+            if domain not in ranking.FREE_MAIL:
+                domains[domain] = r["lead_id"]
+    first = date.fromisoformat(min(r["sent_at"] for r in rows)[:10]) - timedelta(days=1)
+    return addresses, domains, f"{first.day:02d}-{MONTHS[first.month - 1]}-{first.year}"
+
+
+def sales_key(mailbox_email, folder, uid):
+    """How a message read in a sales mailbox is remembered: always with the account in front."""
+    return f"{mailbox_email}/{uid if folder.upper() == 'INBOX' else f'{folder}:{uid}'}"
+
+
+def check_sales_mailboxes():
+    """Sign in to each mailbox in CRM_MAILBOXES (except the bot's own) and read only mail from
+    the addresses or company domains of the leads that person sent a proposal or CRM email to.
+    The mail server is asked for those senders alone, and each message's sender is checked
+    again before anything else is read: no other mail is read, stored or shown, and nothing is
+    marked read. A sign-in that fails is shown to admins in the CRM and alerted on Telegram
+    once a day, naming the mailbox only. Returns how many replies were stored."""
+    import rotation
+    own = {(config.IMAP_USER or "").lower(), (config.FIRST_IMAP_USER or "").lower()}
+    handled = 0
+    for mailbox in mailboxes.all_mailboxes().values():
+        if mailbox.email in own:
+            continue  # the bot's own mailbox is read by the check above
+        try:
+            box = imaplib.IMAP4_SSL(config.IMAP_HOST)
+        except OSError as e:
+            print(f"  {mailbox.email}: mail server not reachable ({safe_error(e)})")
+            continue
+        try:
+            try:
+                box.login(mailbox.email, mailbox.password)
+            except imaplib.IMAP4.error as e:
+                if mailboxes.login_failed(mailbox, e, rotation.today().isoformat()):
+                    db.queue_alert(None, f"⚠️ LeadBot couldn't sign in to the mailbox {mailbox.email}, so replies "
+                                         "to proposals sent from it aren't being read. Check its password in "
+                                         "CRM_MAILBOXES in .env (this alert repeats once a day until it works).")
+                print(f"  {mailbox.email}: sign-in failed")
+                continue
+            mailboxes.login_ok(mailbox)
+            handled += read_sales_mailbox(box, mailbox)
+        finally:
+            try:
+                box.logout()
+            except Exception:
+                pass
+    return handled
+
+
+def read_sales_mailbox(box, mailbox):
+    targets = sales_targets(mailbox.email)
+    if not targets:
+        return 0
+    addresses, domains, since = targets
+    terms = sorted(set(addresses) | {"@" + d for d in domains})
+    skipped, newly_skipped, handled = db.skipped_uids(), [], 0
+    for folder in mail_folders(box):
+        if box.select(quoted(folder), readonly=True)[0] != "OK":
+            continue
+        uids = set()
+        for term in terms:  # the server picks the mail from these senders; nothing else is fetched
+            typ, data = box.uid("search", None, "SINCE", since, "FROM", quoted(term))
+            if typ == "OK" and data and data[0]:
+                uids |= set(data[0].split())
+        for uid in sorted(uids, key=int):
+            key = sales_key(mailbox.email, folder, uid.decode())
+            if key in skipped or db.reply_seen(key):
+                continue
+            try:
+                if read_sales_message(box, uid, key, mailbox, addresses, domains, newly_skipped):
+                    handled += 1
+            except CHECK_ERRORS:
+                raise
+            except Exception as e:
+                print(f"  could not read a message in {mailbox.email} ({safe_error(e)}); left as it was")
+    db.add_skipped(newly_skipped)
+    return handled
+
+
+def read_sales_message(box, uid, key, mailbox, addresses, domains, newly_skipped):
+    """One message the server matched by sender. Its From header is checked against the leads
+    before anything else is read; one that doesn't match is left alone and not remembered."""
+    _, head = box.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (FROM)])")
+    if not head or not isinstance(head[0], tuple):
+        return None
+    sender = parseaddr(email.message_from_bytes(head[0][1]).get("From", ""))[1].lower()
+    lead_id = addresses.get(sender) or domains.get(sender.rsplit("@", 1)[-1])
+    if not lead_id or sender.startswith(BOUNCE_SENDERS):
+        return None
+    _, msg_data = box.uid("fetch", uid, "(BODY.PEEK[])")
+    msg = email.message_from_bytes(msg_data[0][1])
+    message_id = (msg.get("Message-ID") or "").strip() or None
+    if message_id and db.reply_with_message_id(message_id):
+        newly_skipped.append(key)  # already stored from another mailbox or folder
+        return None
+    with db.conn() as c:
+        lead = c.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+    subject = header_text(msg.get("Subject", ""))
+    body = text_of(msg)
+    result = ({"label": "out_of_office", "summary": "automatic reply"} if is_auto_reply(msg, subject)
+              else classifier.classify(f"Subject: {subject}\n\n{body}"))
+    label = result["label"]
+    reply_id = db.add_reply(lead_id, sender, subject, body, label, result["summary"], key, message_id)
+    if not reply_id:
+        return None
+    new_status = status_after(lead["status"], label)
+    if new_status:
+        db.set_status(lead_id, new_status, "inbox")
+    if label == "unsubscribe" and sender != (lead["email"] or "").lower():
+        db.unsubscribe(sender)
+    if label in ALERT_ON or result.get("hold"):
+        db.queue_alert(reply_id, notify.alert_text(lead, sender, subject, label, result["summary"], body)
+                       + f"\n\n(In {mailbox.email}'s mailbox)")
+    print(f"  {label:15} {sender}  {result['summary']}  (in {mailbox.email})")
     return result
 
 

@@ -262,6 +262,33 @@ CREATE TABLE IF NOT EXISTS locks (
     acquired_at TEXT DEFAULT CURRENT_TIMESTAMP,
     expires_at TEXT
 );
+-- the sales team's own mailboxes (CRM_MAILBOXES, mailboxes.py) as the inbox check last found
+-- them: ok = 1 signed in, 0 failed (error says why, without the password; failing_since is
+-- when it started). alerted_on: the day the one Telegram alert about it went out. Passwords
+-- are never stored here or anywhere else.
+CREATE TABLE IF NOT EXISTS mailbox_status (
+    email TEXT PRIMARY KEY,
+    ok INTEGER,
+    error TEXT,
+    checked_at TEXT,
+    failing_since TEXT,
+    alerted_on TEXT
+);
+-- genuine replies to the bot's own emails, forwarded once to CRM_CC_EMAIL (inbox.py). raw is
+-- the reply as it arrived, attached to the forward, and emptied once it has gone. status:
+-- pending, sent, dry_run or failed (tried FORWARD_TRIES times)
+CREATE TABLE IF NOT EXISTS reply_forwards (
+    id INTEGER PRIMARY KEY,
+    reply_id INTEGER UNIQUE REFERENCES replies(id),
+    lead_id INTEGER REFERENCES leads(id),
+    note TEXT,
+    raw BLOB,
+    status TEXT DEFAULT 'pending',
+    attempts INTEGER DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    sent_at TEXT
+);
 """
 
 def postgres():

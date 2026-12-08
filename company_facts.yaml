@@ -1,0 +1,32 @@
+# The only facts a proposal drafted in the CRM (New proposal, proposals.py) may state about
+# TalkSasa. The AI is told to use nothing else: no other prices, discounts, client names or
+# features. Any number in a draft that isn't somewhere in this file is highlighted for the
+# person sending it to check.
+#
+# A line with TODO in it is left out of every draft, numbers and all, until it is filled in
+# (take the word TODO out when you do).
+
+company: TalkSasa Communications Ltd
+website: talksasa.com
+phone:
+  - 0781 000 403
+  - 0712 295 880
+
+services:
+  - Bulk SMS to your customers, members or staff, sent from your own sender name
+  - An SMS API so your own system can send messages automatically
+  - Reseller accounts, with a separate account for each of your clients
+
+pricing:
+  per_sms: KES 0.25 per SMS
+  # Other price tiers, e.g. by monthly volume. Fill these in and remove TODO to let drafts use them.
+  tiers:
+    - TODO volume tier 1 (e.g. "KES ... per SMS from ... SMS a month")
+    - TODO volume tier 2
+  reseller: TODO reseller account pricing
+
+setup: Your account is set up in 1 day
+free_test: 50 test SMS to try the service before you pay
+sender_name: We help you register your own sender name, so messages show your name instead of a number
+reseller: Reseller accounts, with a separate account for each of your clients, so you can manage them one by one
+api: Free API integration support from our team

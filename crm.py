@@ -17,7 +17,10 @@ Settings (.env, all optional):
     SENDER_PHONE     the phone in every reply's signature, whoever sends it
     CRM_SMTP_USER    / CRM_SMTP_PASS   login for that mailbox (default SMTP_USER / SMTP_PASS)
     CRM_SENT_FOLDER  IMAP folder to file a copy of each reply in (default "Sent"; blank = don't)
-    CRM_DRY_RUN      true = record replies but don't actually send them (for testing)
+    CRM_DRY_RUN      true = record replies, proposals and forwards but don't actually send them (for testing)
+    CRM_CC_EMAIL     gets a copy (Cc) of every email and proposal sent from the CRM (default sales@talksasa.com;
+                     empty = no Cc)
+    CRM_MAILBOXES    email:password pairs: a proposal goes out from its sender's own mailbox (proposals.py)
     SESSION_HOURS    how long a sign-in lasts (default 12)
     COOKIE_SECURE    true once the dashboard is served over HTTPS
 """
@@ -203,6 +206,8 @@ def ensure_schema():
                            AND NOT EXISTS (SELECT 1 FROM crm_messages m WHERE m.lead_id = replies.lead_id
                                            AND m.status != 'failed' AND m.sent_at >= replies.received_at)""")
             c.execute("INSERT INTO crm_migrations (name) VALUES ('review_all_replies')")
+        import proposals
+        c.executescript(proposals.SCHEMA)
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (now_utc(),))
 
 
@@ -356,6 +361,8 @@ def install(app):
         return response
 
     app.include_router(router)
+    import proposals
+    app.include_router(proposals.router)
 
 
 def current_user(request: Request):
@@ -442,7 +449,11 @@ def logout(request: Request):
 
 @router.get("/api/auth/me")
 def me(user=Depends(current_user)):
-    return {"user": user, "dry_run": CRM_DRY_RUN, "from_email": CRM_FROM_EMAIL, "sender_name": sender_name(user)}
+    import mailboxes
+    # admins see which of the sales mailboxes (CRM_MAILBOXES) the inbox check couldn't sign in to
+    warnings = mailboxes.warnings() if user["role"] == "admin" else []
+    return {"user": user, "dry_run": CRM_DRY_RUN, "from_email": CRM_FROM_EMAIL, "sender_name": sender_name(user),
+            "mailbox_warnings": [{"email": w["email"], "since": iso(w["since"])} for w in warnings]}
 
 
 @router.post("/api/auth/password")
@@ -1034,6 +1045,14 @@ def _html_signature(user):
             + "<br>".join(html.escape(line) for line in rest) + "</div>")
 
 
+def cc_for(to, from_address=None):
+    """CRM_CC_EMAIL, unless it is empty or the email goes to it (or from it) anyway."""
+    cc = (config.CRM_CC_EMAIL or "").strip()
+    if not cc or not EMAIL_RE.match(cc):
+        return None
+    return None if cc.lower() in {(to or "").strip().lower(), (from_address or "").strip().lower()} else cc
+
+
 def build_email(user, to, subject, text, orig=None, who="", refs=(), files=()):
     """The email as it goes out: plain text and HTML versions, then any attachments.
     Returns it with its plain text, which is what the conversation keeps."""
@@ -1049,6 +1068,9 @@ def build_email(user, to, subject, text, orig=None, who="", refs=(), files=()):
     msg = EmailMessage()
     msg["From"] = formataddr((f"{sender_name(user)} from TalkSasa", CRM_FROM_EMAIL))
     msg["To"] = to
+    cc = cc_for(to, CRM_FROM_EMAIL)   # every email sent from the CRM: a copy to the team's shared inbox
+    if cc:
+        msg["Cc"] = cc
     msg["Reply-To"] = CRM_FROM_EMAIL
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)

@@ -81,6 +81,18 @@ Microfinance banks: `python targeting.py import-microfinance` adds every bank in
 
 Columns: `company,website,industry,email`. Leave `email` blank to have it scraped. Good public sources: SASRA licensed SACCO list, Ministry of Education school lists, Kenya Yellow Pages, chamber of commerce and trade association member lists. Skip LinkedIn and Google Maps scraping (against their terms).
 
+## Proposals from the CRM
+
+**New proposal** (CRM, admin and sales): fill in the recipient's email, contact name, company, website (optional), what the proposal is about (SMS service, API integration, reseller account, pricing) and notes on the company and its needs. **Draft** has `WRITER_MODEL` write a short, plain email in the "you" style from that form and `company_facts.yaml` alone: it may not state any price, discount, client name or feature that isn't in that file, and lines with `TODO` (the other price tiers, until you fill them in) are left out. The subject and text are editable, and every number that isn't in `company_facts.yaml` is highlighted for you to check. Nothing goes out until someone presses **Send**.
+
+- **Who it's from.** If the sender's CRM email is in `CRM_MAILBOXES`, from their own mailbox, signed with their name, phone and email. Otherwise from `CRM_FROM_EMAIL` as "{name} from TalkSasa", with Reply-To their own email. Both use `SMTP_HOST`/`SMTP_PORT` (and `IMAP_HOST` to read and file in Sent). Every proposal is Cc'd to `CRM_CC_EMAIL`; the company profile PDF (the one set in Email templates, else `ATTACH_PDF`) can be attached.
+- **What it records.** The proposal (text, type, sender, time, status "proposal sent") on the lead, which is made if neither its address nor its domain is known and linked if one is. The lead is assigned to the sender and moves to "Proposal sent" (one that has replied, has a meeting or is won or lost keeps its stage), its history says so, and its email domain goes on the do-not-contact list, so the bot's own templates and follow-ups stop for that company (never for a free-mail domain like gmail.com: then only that lead stops). Proposals aren't counted toward `DAILY_LIMIT` or `GROUP_DAILY_LIMIT`.
+- **Replies to proposals.** Each inbox check also signs in to each mailbox in `CRM_MAILBOXES` and asks the server only for mail from the addresses and company domains of leads that person sent a proposal or CRM email to. It is labelled, linked to the lead, shown in the CRM and alerted on Telegram as usual, and left unread in their mailbox; no other mail is read, stored or shown. If a mailbox can't be signed in to, admins see a warning in the CRM and Telegram gets one alert a day naming the mailbox (never the password).
+- **Copies.** Every email sent from the CRM (replies and new emails) is Cc'd to `CRM_CC_EMAIL`. Each genuine reply to the bot's own emails (not a bounce, auto-reply, out-of-office, helpdesk acknowledgement or unsubscribe) is forwarded once to `CRM_CC_EMAIL` from the bot's mailbox, with the reply attached and a note giving its label, company, niche and its CRM link (`CRM_URL`). The bot's own cold emails and follow-ups never get a Cc.
+- `CRM_DRY_RUN=true` records proposals, CRM emails and forwards but sends none of them.
+
+`CRM_MAILBOXES` holds passwords: it is read from the environment only (put it in `.env` on the server, never in a file that is committed), and is never logged, shown, saved to the database or written to a file.
+
 ## Before the first real send
 
 - [ ] Separate outreach domain (not talksasa.co.ke), so spam flags can't hurt the main domain

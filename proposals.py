@@ -1,0 +1,466 @@
+"""New proposal, in the CRM (admin and sales): a short proposal email to one organisation,
+drafted by the AI from the form and company_facts.yaml alone, edited by a person and sent only
+when they press Send.
+
+Draft: WRITER_MODEL (on Groq; the local model with Ollama) writes the subject and text from
+the form (recipient, contact name, company, website, proposal type, notes) and the facts in
+company_facts.yaml, and nothing else. Every number in the draft that isn't in that file is
+listed, and highlighted on the page, for the sender to check.
+
+Send: from the sender's own mailbox when their CRM email has an entry in CRM_MAILBOXES
+(mailboxes.py), signed with their name; otherwise from CRM_FROM_EMAIL as "<name> from TalkSasa"
+with Reply-To their own address. Cc CRM_CC_EMAIL. The company profile PDF can be attached.
+CRM_DRY_RUN=true records the proposal but sends nothing.
+
+Records: the proposal is saved on the lead (made if neither its address nor its domain is
+known, linked if one is), the lead is assigned to the sender, the lead's history says so, and
+its email domain goes on the do-not-contact list, so the bot's own templates and follow-ups
+stop for that company. Proposals are not in the sent table, so they never count toward
+DAILY_LIMIT or GROUP_DAILY_LIMIT.
+"""
+import html
+import imaplib
+import json
+import re
+import smtplib
+import ssl
+import time
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
+from pathlib import Path
+from typing import Optional
+
+import yaml
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+import classifier
+import config
+import crm
+import db
+import mailboxes
+import ranking
+
+HERE = Path(__file__).parent
+FACTS_PATH = HERE / "company_facts.yaml"
+TYPES = {"sms": "SMS service", "api": "API integration", "reseller": "Reseller account", "pricing": "Pricing"}
+STATUS = "proposal_sent"   # the lead's stage once a proposal has gone, unless it is further on
+# A lead at one of these moves to STATUS; one that has replied, has a meeting or is won or lost keeps its own
+MOVES_ON = ("new", "verified", "sent", "excluded")
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+# Words a draft must not use unless the facts do: offers the facts file doesn't make
+OFFER_WORDS = re.compile(r"\b(discount(?:ed|s)?|promo(?:tion)?|special offer|limited[- ]time|% off)\b", re.I)
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------- facts
+
+def facts_text(path=None):
+    """company_facts.yaml without comments, blank lines and any line with TODO in it."""
+    lines = []
+    for line in Path(path or FACTS_PATH).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or "TODO" in line:
+            continue
+        lines.append(line.split(" #", 1)[0].rstrip())
+    text = "\n".join(lines)
+    yaml.safe_load(text)  # a broken file stops drafting instead of feeding the AI nonsense
+    return text
+
+
+def numbers_in(text):
+    """Every number in the text as written, without thousands commas ("10,000" -> "10000")."""
+    out = []
+    for n in NUMBER.findall(text or ""):
+        if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", n):
+            n = n.replace(",", "")
+        out.append(n)
+    return out
+
+
+def fact_numbers():
+    return set(numbers_in(facts_text()))
+
+
+def unknown_numbers(text, known=None):
+    """The numbers in the text that aren't in the facts file, in order, each once."""
+    known = fact_numbers() if known is None else known
+    out = []
+    for n in numbers_in(text):
+        if n not in known and n not in out:
+            out.append(n)
+    return out
+
+
+def warnings_for(subject, body, known=None, facts=None):
+    """What the sender should check before sending: numbers not in the facts, offer words."""
+    text = f"{subject}\n{body}"
+    out = []
+    unknown = unknown_numbers(text, known)
+    if unknown:
+        out.append("These numbers aren't in company_facts.yaml: " + ", ".join(unknown) + ". Check each one.")
+    facts = facts_text() if facts is None else facts
+    words = sorted({m.group(0).lower() for m in OFFER_WORDS.finditer(text)} - {
+        m.group(0).lower() for m in OFFER_WORDS.finditer(facts)})
+    if words:
+        out.append("The facts file makes no such offer: " + ", ".join(f'"{w}"' for w in words) + ".")
+    return out
+
+
+# ---------------------------------------------------------------- the draft
+
+PROMPT = """You write a short proposal email from TalkSasa, a Kenyan bulk SMS company, to one organisation.
+
+FACTS ABOUT TALKSASA (the only things you may say about TalkSasa):
+\"\"\"
+{facts}
+\"\"\"
+
+THE ORGANISATION (from our salesperson's form):
+Contact name: {contact}
+Company: {company}
+Website: {website}
+What the proposal is about: {kind}
+Notes on the company and what it needs: \"\"\"{notes}\"\"\"
+
+Rules:
+- Write to the contact in the second person ("you", "your team"): plain, warm and direct, as one person writing to another. No hype, no exclamation marks, no buzzwords.
+- Body: 90 to 170 words, short paragraphs, plain text. No markdown, no links except talksasa.com.
+- Start with "Hello {greeting_name}," and end with one clear next step (a short call, or trying the free test SMS). No sign-off and no signature: ours is added.
+- For anything about TalkSasa (prices, numbers, timings, services, features) use ONLY the facts above, word for word where you can. Never invent or estimate a price, price tier, discount, offer, deadline, client name, testimonial, statistic or feature that isn't in the facts. If they need something the facts don't cover, say we'll confirm it on a call.
+- Use only the facts that matter for "{kind}" and their needs.
+- Say nothing about the organisation beyond what the form says.
+- Subject: short and specific to them, at most 8 words, no clickbait.
+
+Return ONLY JSON: {{"subject": "...", "body": "..."}}"""
+
+
+def _clean_line(value, limit):
+    return re.sub(r"\s+", " ", (value or "")).strip()[:limit]
+
+
+def draft(form):
+    """{"subject", "body"} written by WRITER_MODEL from the form and the facts file."""
+    contact = _clean_line(form.contact_name, 100)
+    prompt = PROMPT.format(facts=facts_text(), contact=contact or "(not given)",
+                           company=_clean_line(form.company, 200), website=_clean_line(form.website, 200) or "(not given)",
+                           kind=TYPES[form.proposal_type], notes=(form.notes or "").strip()[:3000] or "(none)",
+                           greeting_name=contact.split(" ")[0] if contact else "there")
+    raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
+    data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+    subject = _clean_line(str(data.get("subject", "")), 200)
+    body = str(data.get("body", "")).replace("\r\n", "\n").strip()
+    if not subject or not body:
+        raise ValueError("the AI's answer had no subject or no text")
+    return {"subject": subject, "body": body}
+
+
+# ---------------------------------------------------------------- the email
+
+def sender_of(user):
+    """How a proposal from this user goes out: (mailbox or None, From, Reply-To or None)."""
+    mailbox = mailboxes.for_email(user["email"])
+    if mailbox:
+        return mailbox, formataddr((user["name"], mailbox.email)), None
+    return None, formataddr((f"{user['name']} from TalkSasa", crm.CRM_FROM_EMAIL)), user["email"]
+
+
+def signature(user):
+    """The sender's own name, the company, their phone (SENDER_PHONE if they have none) and their email."""
+    lines = [user["name"], config.COMPANY]
+    phone = (user.get("phone") or "").strip() or (config.SENDER_PHONE or "").strip()
+    if phone:
+        lines.append(phone)
+    lines.append(user["email"])
+    return "\n".join(lines)
+
+
+def build(user, to, subject, text, pdf=None):
+    """The proposal as it goes out (plain text and HTML, the PDF if any) and its plain text."""
+    mailbox, from_header, reply_to = sender_of(user)
+    from_address = mailbox.email if mailbox else crm.CRM_FROM_EMAIL
+    sig = signature(user)
+    plain = text + "\n\n" + sig
+    name, *rest = sig.splitlines()
+    page = (f'<div style="{crm.FONT}">{crm._html_text(text)}'
+            f'<div style="margin-top:22px;padding-top:10px;border-top:1px solid #e6e6e6;font-size:13px;'
+            f'line-height:1.5;color:#555555"><strong style="color:#222222">{html.escape(name)}</strong><br>'
+            + "<br>".join(html.escape(line) for line in rest) + "</div></div>")
+    msg = EmailMessage()
+    msg["From"] = from_header
+    msg["To"] = to
+    cc = crm.cc_for(to, from_address)
+    if cc:
+        msg["Cc"] = cc
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=(from_address or "talksasa.co.ke").split("@")[-1])
+    msg.set_content(plain)
+    msg.add_alternative(f"<!doctype html><html><body style=\"margin:0;padding:16px 0\">{page}</body></html>",
+                        subtype="html")
+    if pdf:
+        msg.add_attachment(pdf["data"], maintype="application", subtype="pdf", filename=pdf["filename"])
+    return msg, plain, mailbox
+
+
+def deliver(msg, mailbox):
+    """Send it: from the sender's own mailbox when they have one, else the CRM mailbox.
+    Nothing is sent with CRM_DRY_RUN. An error never carries the mailbox's password."""
+    if crm.CRM_DRY_RUN:
+        return
+    user, password = (mailbox.email, mailbox.password) if mailbox else (crm.CRM_SMTP_USER, crm.CRM_SMTP_PASS)
+    if not (config.SMTP_HOST and user and password):
+        raise RuntimeError("Email isn't set up: SMTP_HOST and the mailbox login are missing from .env.")
+    try:
+        ctx = ssl.create_default_context()
+        if config.SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(config.SMTP_HOST, 465, context=ctx, timeout=30) as s:
+                s.login(user, password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=30) as s:
+                s.starttls(context=ctx)
+                s.login(user, password)
+                s.send_message(msg)
+    except Exception as e:
+        text = f"{type(e).__name__}: {e}"
+        raise RuntimeError(mailbox.scrub(text) if mailbox else text.replace(password, "********")) from None
+
+
+def file_in_sent(msg, mailbox):
+    """Best effort: a copy in the sending mailbox's Sent folder, so it shows in webmail."""
+    if mailbox is None:
+        return crm._file_in_sent(msg)
+    if crm.CRM_DRY_RUN or not crm.CRM_SENT_FOLDER or not config.IMAP_HOST:
+        return
+    try:
+        with imaplib.IMAP4_SSL(config.IMAP_HOST, timeout=20) as m:
+            m.login(mailbox.email, mailbox.password)
+            m.append(crm.CRM_SENT_FOLDER, "\\Seen", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+    except Exception:
+        pass  # never logged: the error could name the login
+
+
+def profile_pdf():
+    """The company profile PDF (the one set in the CRM's email settings, else ATTACH_PDF), or None."""
+    import sender
+    path = sender.attachment()
+    if not path:
+        return None
+    data = path.read_bytes()
+    return {"filename": path.name, "content_type": "application/pdf", "size": len(data), "data": data}
+
+
+# ---------------------------------------------------------------- records
+
+def _domain(address):
+    domain = db.email_domain(address)
+    return None if not domain or domain in ranking.FREE_MAIL else domain
+
+
+def match_lead(c, to, user):
+    """The lead a proposal to this address belongs to: the lead with that address, else one
+    on the same company domain (never a free-mail one like gmail.com), or None. Of several on
+    the domain, the sender's own first, then one that can still be emailed, then the oldest."""
+    lead = c.execute("SELECT * FROM leads WHERE lower(email) = ?", (to,)).fetchone()
+    if lead:
+        return lead
+    domain = _domain(to)
+    if not domain:
+        return None
+    rows = [r for r in c.execute("SELECT * FROM leads WHERE lower(email) LIKE ? OR lower(website) LIKE ? ORDER BY id",
+                                 ("%@" + domain, "%" + domain + "%"))
+            if db.email_domain(r["email"]) == domain or db.email_domain(r["website"]) == domain]
+    rows.sort(key=lambda r: (r["claimed_by"] != user["id"], r["status"] in crm.NO_EMAIL))
+    return rows[0] if rows else None
+
+
+def check_lead(c, lead, to, user):
+    """Refuse a proposal the CRM shouldn't send. Returns nothing."""
+    if db.is_suppressed(to):
+        raise HTTPException(409, f"{to} bounced or asked not to be emailed. Don't email that address.")
+    if lead is None:
+        return
+    if lead["status"] == "unsubscribed" or (lead["email"] or "").lower() == to and lead["status"] in crm.NO_EMAIL:
+        raise HTTPException(409, f"{lead['company'] or to} unsubscribed or its address bounced. Don't email them.")
+    if lead["claimed_by"] and lead["claimed_by"] != user["id"] and user["role"] != "admin":
+        raise HTTPException(409, "Someone else is handling this company. Ask an admin to reassign it.")
+
+
+def _new_lead(c, form, to):
+    website = (form.website or "").strip() or _domain(to) or ""
+    return c.execute("INSERT INTO leads (company, website, industry, email, source, discovered_at, status)"
+                     " VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,?) RETURNING id",
+                     (form.company.strip(), website, "", to, "proposal", STATUS)).fetchone()[0]
+
+
+def record(c, lead, form, user, to, subject, plain, msg, status, error, pdf):
+    """Save a proposal that went out (or was saved in test mode) on its lead, making the lead
+    if there is none. Returns the lead's id."""
+    created = lead is None
+    lead_id = _new_lead(c, form, to) if created else lead["id"]
+    if created:
+        db.log_event(c, lead_id, "discovered", source="proposal", by=user["name"])
+    message_id = c.execute("""INSERT INTO crm_messages (lead_id, user_id, to_email, subject, body, message_id,
+                 in_reply_to, status, error) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id""",
+                           (lead_id, user["id"], to, subject, plain, msg["Message-ID"], None, status, error)).fetchone()[0]
+    if pdf:
+        c.execute("""INSERT INTO crm_attachments (message_id, lead_id, filename, content_type, size, data)
+                     VALUES (?,?,?,?,?,?)""", (message_id, lead_id, pdf["filename"], pdf["content_type"], pdf["size"], pdf["data"]))
+    c.execute("""INSERT INTO crm_proposals (lead_id, user_id, crm_message_id, to_email, contact_name, company, website,
+                 proposal_type, notes, subject, body, from_email, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (lead_id, user["id"], message_id, to, _clean_line(form.contact_name, 100), form.company.strip(),
+               (form.website or "").strip(), form.proposal_type, (form.notes or "").strip(), subject, plain,
+               msg["From"], STATUS))
+    now = crm.now_utc()
+    old = None if created else lead["status"]
+    if not created and old in MOVES_ON:
+        c.execute("UPDATE leads SET status = ? WHERE id = ?", (STATUS, lead_id))
+        db.log_event(c, lead_id, "status_changed", old=old, new=STATUS, by="crm")
+    if created or lead["claimed_by"] != user["id"]:
+        c.execute("UPDATE leads SET claimed_by = ?, claimed_at = ? WHERE id = ?", (user["id"], now, lead_id))
+        crm.log_event(c, lead_id, user["id"], "assigned", f"{user['name']}, by sending a proposal")
+    c.execute("UPDATE leads SET crm_emailed_at = ? WHERE id = ? AND crm_emailed_at IS NULL", (now, lead_id))
+    if (form.website or "").strip():
+        c.execute("UPDATE leads SET website = ? WHERE id = ? AND COALESCE(website, '') = ''", (form.website.strip(), lead_id))
+    db.log_event(c, lead_id, "proposal_sent", type=TYPES[form.proposal_type], to=to, by=user["name"],
+                 crm_message_id=message_id, test=True if status == "dry_run" else None)
+    crm.log_event(c, lead_id, user["id"], "proposal_sent", f"{TYPES[form.proposal_type]} to {to}")
+    domain = _domain(to)
+    if domain:  # the bot's own templates and follow-ups stop for the whole company
+        c.execute("INSERT INTO do_not_contact (domain, reason) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                  (domain, f"proposal sent by {user['name']}"))
+    return lead_id
+
+
+# ---------------------------------------------------------------- routes
+
+class ProposalForm(BaseModel):
+    to: str
+    contact_name: str = ""
+    company: str
+    website: str = ""
+    proposal_type: str
+    notes: str = ""
+
+
+class ProposalIn(ProposalForm):
+    subject: str
+    body: str
+    attach_profile: bool = False
+
+
+def _check_form(form):
+    to = (form.to or "").strip().lower()
+    if not crm.EMAIL_RE.match(to):
+        raise HTTPException(400, "Enter the recipient's email address.")
+    if not (form.company or "").strip():
+        raise HTTPException(400, "Enter the company's name.")
+    if len(form.company) > 200 or len(form.contact_name or "") > 100 or len(form.website or "") > 300:
+        raise HTTPException(400, "The name, company or website is too long.")
+    if form.proposal_type not in TYPES:
+        raise HTTPException(400, "Pick what the proposal is about.")
+    if len(form.notes or "") > 5000:
+        raise HTTPException(400, "Keep the notes under 5,000 characters.")
+    site = (form.website or "").strip()
+    if site and not re.match(r"^(https?://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(/[^\s<>\"']*)?$", site):
+        raise HTTPException(400, "The website doesn't look right. Leave it empty or enter e.g. acme.co.ke.")
+    return to
+
+
+@router.get("/api/crm/proposals/setup")
+def setup(user=Depends(crm.current_user)):
+    """What the form needs: the types, who the proposal goes out as (never a password), the Cc,
+    the PDF that can be attached and the numbers in the facts file (for highlighting)."""
+    mailbox, from_header, reply_to = sender_of(user)
+    import sender
+    pdf = sender.attachment()
+    try:
+        numbers, facts_problem = sorted(fact_numbers()), None
+    except Exception as e:
+        numbers, facts_problem = [], f"company_facts.yaml couldn't be read ({type(e).__name__})."
+    return {"types": TYPES, "from": from_header, "reply_to": reply_to, "own_mailbox": bool(mailbox),
+            "cc": crm.cc_for("", mailbox.email if mailbox else crm.CRM_FROM_EMAIL),
+            "attachment": pdf.name if pdf else None, "dry_run": crm.CRM_DRY_RUN,
+            "fact_numbers": numbers, "facts_problem": facts_problem}
+
+
+@router.post("/api/crm/proposals/draft")
+def make_draft(form: ProposalForm, user=Depends(crm.current_user)):
+    _check_form(form)
+    try:
+        out = draft(form)
+    except Exception as e:
+        raise HTTPException(502, f"The draft couldn't be written ({type(e).__name__}: {str(e)[:200]}). "
+                                 "Try again, or write it yourself.")
+    known = fact_numbers()
+    return {**out, "unknown_numbers": unknown_numbers(out["subject"] + "\n" + out["body"], known),
+            "warnings": warnings_for(out["subject"], out["body"], known)}
+
+
+@router.post("/api/crm/proposals")
+def send_proposal(body: ProposalIn, user=Depends(crm.current_user)):
+    """Send a proposal: only ever from this route, when a person presses Send."""
+    to = _check_form(body)
+    subject = _clean_line(body.subject, 200)
+    text = (body.body or "").replace("\r\n", "\n").strip()
+    if not subject:
+        raise HTTPException(400, "Add a subject.")
+    if not text:
+        raise HTTPException(400, "Write the proposal first, or press Draft.")
+    if len(text) > 20000:
+        raise HTTPException(400, "That proposal is too long.")
+    pdf = None
+    if body.attach_profile:
+        pdf = profile_pdf()
+        if not pdf:
+            raise HTTPException(400, "No company profile PDF is set up. An admin can add one in Email templates.")
+    with crm.conn() as c:
+        check_lead(c, match_lead(c, to, user), to, user)
+    msg, plain, mailbox = build(user, to, subject, text, pdf)
+    if not mailbox and not (crm.CRM_FROM_EMAIL and crm.EMAIL_RE.match(crm.CRM_FROM_EMAIL)):
+        raise HTTPException(503, "Proposals aren't set up yet: add CRM_FROM_EMAIL to .env, or this person's "
+                                 "mailbox to CRM_MAILBOXES, and restart.")
+    status, error = ("dry_run" if crm.CRM_DRY_RUN else "sent"), None
+    try:
+        deliver(msg, mailbox)
+    except Exception as e:
+        status, error = "failed", str(e)[:300]
+    with crm.conn() as c:
+        lead = match_lead(c, to, user)  # again: it may have changed while the email went out
+        if status == "failed":
+            if lead is not None:
+                c.execute("""INSERT INTO crm_messages (lead_id, user_id, to_email, subject, body, message_id, status, error)
+                             VALUES (?,?,?,?,?,?,?,?)""", (lead["id"], user["id"], to, subject, plain, msg["Message-ID"],
+                                                          status, error))
+                crm.log_event(c, lead["id"], user["id"], "proposal_failed", error)
+            c.commit()
+            raise HTTPException(502, f"The proposal didn't send: {error}")
+        lead_id = record(c, lead, body, user, to, subject, plain, msg, status, error, pdf)
+    file_in_sent(msg, mailbox)
+    return {"ok": True, "status": status, "lead_id": lead_id, "to": to, "from": str(msg["From"]),
+            "cc": msg["Cc"]}
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS crm_proposals (
+    id INTEGER PRIMARY KEY,
+    lead_id INTEGER NOT NULL REFERENCES leads(id),
+    user_id INTEGER REFERENCES users(id),
+    crm_message_id INTEGER REFERENCES crm_messages(id),
+    to_email TEXT,
+    contact_name TEXT,
+    company TEXT,
+    website TEXT,
+    proposal_type TEXT,     -- sms / api / reseller / pricing (TYPES)
+    notes TEXT,
+    subject TEXT,
+    body TEXT,              -- the plain text that went out, signature included
+    from_email TEXT,
+    status TEXT,            -- proposal_sent
+    sent_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_crm_proposals_lead ON crm_proposals(lead_id);
+"""
