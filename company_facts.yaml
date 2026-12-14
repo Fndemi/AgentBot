@@ -40,7 +40,6 @@ pricing:
   tier_2: "Top-ups of KES 10,001 - 30,000: KES 0.30 per SMS"
   tier_3: "Top-ups of KES 30,001 and above: KES 0.25 per SMS"
   from_rate: "From KES 0.25 per SMS (the rate for top-ups of KES 30,001 and above)"
-  negotiable: Prices are negotiable, especially for larger volumes
   reseller: Reseller (wholesale) rates are shared on request - never quote a reseller price
 
 credits: SMS credits never expire

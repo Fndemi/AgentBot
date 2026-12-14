@@ -170,7 +170,7 @@ def test_the_document_has_the_proposal_shape_and_only_facts_about_us():
              "An example message: \"Dear Parent", "## What we propose", "- **Web portal**", "- **Support**",
              "## Getting started", "1. Your account is set up in 1 day.", "## Pricing",
              "- Top-ups up to KES 10,000: KES 0.35 per SMS", "- Top-ups of KES 30,001 and above: KES 0.25 per SMS",
-             "Prices are negotiable", "## Next steps", SLOTS[0],
+             "SMS credits never expire", "## Next steps", SLOTS[0],
              "## Contact\n**Asha Wanjiku**\n0700 111 222\nasha@talksasa.co.ke"]
     at = [doc.index(part) for part in order]
     assert at == sorted(at)
@@ -307,7 +307,7 @@ def test_the_pdf_is_on_letterhead_and_has_the_whole_proposal():
     assert pages in (1, 2)
     for part in ("Bulk SMS Proposal for Mwangaza Hills Academy", "PROPOSAL", "TalkSasa Communications Ltd",
                  "Viewpark Towers, 13th Floor", "0781 000 403", "sales@talksasa.com", f"Page 1 of {pages}",
-                 "ABOUT TALKSASA", "Fee reminders", "KES 0.25 per SMS", "Prices are negotiable", "M-Pesa dates",
+                 "ABOUT TALKSASA", "Fee reminders", "KES 0.25 per SMS", "SMS credits never expire", "M-Pesa dates",
                  "Asha Wanjiku"):
         assert part in text, part
     assert "?" not in text.replace("[", "")   # every character could be shown
@@ -1224,3 +1224,13 @@ def test_speed_claims_are_taken_out_and_promised_outcomes_are_serious():
     fewer = full_email().replace("so important notices are less likely to be missed", "so fewer notices are missed")
     assert not any(p.startswith("Promises") for p in proposals.email_problems(   # an outcome the brief allows
         "s", fewer, proposals.scenario("new_prospect"), True, proposals.known_numbers(SLOTS), SLOTS))
+
+
+def test_the_proposal_never_says_prices_are_negotiable():
+    for key in SCENARIOS:
+        class Form(School):
+            scenario = key
+        doc = proposals.compose_document(Form, parts(), SLOTS, sender=USER)
+        assert not re.search(r"negotia|discount", doc, re.I), key
+        assert "## Pricing" in doc and "KES 0.25 per SMS" in doc and "SMS credits never expire" in doc
+    assert "negotiable" not in (Path(proposals.__file__).parent / "company_facts.yaml").read_text(encoding="utf-8")

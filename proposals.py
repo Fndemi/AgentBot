@@ -447,7 +447,7 @@ def compose_document(form, parts, slots, sender=None, on=None):
     lines += ["", "## Pricing",
               (f"{_sentence(pricing['rule'])[:-1]}:" if pricing.get("rule") else "Our prices per SMS:")]
     lines += [f"- {t}" for t in tiers]
-    lines.append(f"{_sentence(_fact(f, 'pricing', 'negotiable'))} {_sentence(_fact(f, 'credits'))} "
+    lines.append(f"{_sentence(_fact(f, 'credits'))} "
                  f"You can pay by {_fact(f, 'payment')}.")
     if form.proposal_type == "reseller" and pricing.get("reseller"):
         lines.append(_sentence(pricing["reseller"].split(" - ")[0]))   # never a reseller price
