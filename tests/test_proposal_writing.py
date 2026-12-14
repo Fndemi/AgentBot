@@ -22,7 +22,7 @@ SCENARIOS = ("new_prospect", "spoken", "has_provider", "has_provider_spoken", "r
 
 def parts(**changes):
     out = {"industry": "school",
-           "understanding": ["You run a day and boarding primary school in Thika.", "Parents hear from you by circular."],
+           "need": "Fee reminders and closing dates are easier to manage when every parent gets the same message.",
            "uses": [{"title": "Fee reminders", "text": "Remind parents of fee balances before the term starts"},
                     {"title": "Exam timetables", "text": "Send each class its exam dates."},
                     {"title": "Emergency notices", "text": "Reach every parent at once if the school must close."}],
@@ -152,26 +152,92 @@ def test_the_document_has_the_proposal_shape_and_only_facts_about_us():
     order = ["# Bulk SMS Proposal for Mwangaza Hills Academy", "Prepared for: Mwangaza Hills Academy, attention Mary Kamau",
              "Prepared by: TalkSasa Communications Ltd", "Date: ", "## About TalkSasa",
              "Our clients include Isuzu, Sun King and Centipid.",
-             "## Communicating with your parents, guardians, students and staff",
              "## How SMS could help Mwangaza Hills Academy",
+             "Fee reminders and closing dates are easier to manage when every parent gets the same message.",
              "- **Fee reminders**: Remind parents of fee balances before the term starts.",
              "An example message: \"Dear Parent", "## What we propose", "- **Web portal**", "- **Support**",
              "## Getting started", "1. Your account is set up in 1 day.", "## Pricing",
              "- Top-ups up to KES 10,000: KES 0.35 per SMS", "- Top-ups of KES 30,001 and above: KES 0.25 per SMS",
-             "Prices are negotiable", "## Next steps", SLOTS[0], "## Contact", "**Asha Wanjiku**",
-             "Viewpark Towers"]
+             "Prices are negotiable", "## Next steps", SLOTS[0],
+             "## Contact\n**Asha Wanjiku**\n0700 111 222\nasha@talksasa.co.ke"]
     at = [doc.index(part) for part in order]
     assert at == sorted(at)
+    assert doc.endswith("asha@talksasa.co.ke")              # the salesperson only: no address or company numbers
+    assert "Viewpark" not in doc and "0781" not in doc and "sales@talksasa.com" not in doc
+    assert "Communicating with" not in doc and "alongside your current provider" not in doc
     assert "eseller" not in doc and "one-time fee" not in doc and "99.9" not in doc and "uptime" not in doc
     known = proposals.known_numbers(SLOTS, [proposals.today_text(), USER["phone"]])
     assert proposals.unknown_numbers(doc, known) == []
     assert proposals.check_document(doc) == []
 
 
+def test_the_need_lines_never_describe_them_back_or_claim_speed():
+    doc = proposals.compose_document(School, parts(need="You are a busy school with about 600 pupils. As a school, "
+                                                       "you serve many families."), SLOTS)
+    assert "busy school" not in doc and "serve many" not in doc
+    head = doc.split("## How SMS could help Mwangaza Hills Academy\n", 1)[1]
+    assert head.startswith("- **Fee reminders**")          # nothing specific left: straight to the uses
+    lines = proposals.need_lines("Parents get every notice instantly, within seconds. Your school runs on WhatsApp. "
+                                 "Fee balances are easier to follow up when each parent gets a reminder.",
+                                 "Talks to parents through WhatsApp class groups and printed circulars.")
+    assert lines == "Parents get every notice. Fee balances are easier to follow up when each parent gets a reminder."
+    assert proposals.need_lines("Talks to parents through WhatsApp class groups.",
+                                "Talks to parents through WhatsApp class groups.") == ""   # our notes read back
+    got = proposals.compose_document(School, parts(uses=[
+        {"title": "Deposit alerts", "text": "Members get instant notices, delivered immediately"},
+        *parts()["uses"][1:]]), SLOTS)
+    assert "- **Deposit alerts**: Members get notices, delivered." in got
+
+
+def test_a_prospect_with_a_provider_gets_working_alongside_it():
+    for key in ("has_provider", "has_provider_spoken"):
+        class Form(School):
+            scenario = key
+        doc = proposals.compose_document(Form, parts(), SLOTS)
+        assert doc.index("## What we propose") < doc.index("## Working alongside your current provider") < doc.index(
+            "## Getting started")
+        section = doc.split("## Working alongside your current provider\n", 1)[1].split("\n\n", 1)[0]
+        assert "keep your current provider" in section and "second route" in section and "backup" in section
+        assert "compare our rates" in section and "part of your messages" in section
+        assert not proposals.KNOCKS.search(section) and not re.search(r"switch|move everything", section, re.I)
+    for key in ("new_prospect", "spoken", "requested", "followup"):
+        class Other(School):
+            scenario = key
+        assert "Working alongside" not in proposals.compose_document(Other, parts(), SLOTS)
+
+
+@pytest.mark.parametrize("raw, tidy", [
+    ("WATU CREDIT SACCO", "Watu Credit SACCO"), ("watu credit sacco ltd", "Watu Credit SACCO Ltd"),
+    ("mwangaza hills academy", "Mwangaza Hills Academy"), ("KCB bank kenya plc", "KCB Bank Kenya PLC"),
+    ("kasuku fibre isp", "Kasuku Fibre ISP"), ("tumaini self-help ngo", "Tumaini Self-Help NGO"),
+    ("ST. MARY'S GIRLS SCHOOL", "St. Mary's Girls School"), ("iHub Ltd", "iHub Ltd"), ("Bank of Africa", "Bank of Africa"),
+])
+def test_company_names_are_tidied(raw, tidy):
+    assert proposals.tidy_company(raw) == tidy
+
+
+def test_the_tidy_name_is_used_everywhere(team, outbox, monkeypatch):
+    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL))
+    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "company": "WATU CREDIT sacco"}).json()
+    assert d["subject"] == "Bulk SMS proposal for Watu Credit SACCO"
+    assert d["document"].startswith("# Bulk SMS Proposal for Watu Credit SACCO\nPrepared for: Watu Credit SACCO")
+    r = team["asha"].post("/api/crm/proposals", json={**FORM, "company": "WATU CREDIT sacco", "subject": d["subject"],
+                                                      "body": d["body"], "document": d["document"], "attach_profile": False})
+    assert r.json()["attachments"] == ["TalkSasa proposal for Watu Credit SACCO.pdf"]
+    with db.conn() as c:
+        assert c.execute("SELECT company FROM crm_proposals").fetchone()[0] == "Watu Credit SACCO"
+
+
 def test_the_document_names_sender_id_fees_api_help_and_reseller_terms_only_when_they_apply():
     doc = proposals.compose_document(School, parts(services=["api", "sender_name"]), SLOTS)
-    assert "one-time fee: KES 6,950 with Safaricom and KES 7,500 with Airtel" in doc
+    assert ("If you'd like your sender name registered with us: one-time fee of KES 6,950 with Safaricom and "
+            "KES 7,500 with Airtel.") in doc
     assert "our team helps you with it at no cost" in doc and doc.index("**SMS API**") < doc.index("**Your own sender name**")
+
+    class HasOne(School):
+        history = "They already have a sender name registered with Safaricom."
+    doc = proposals.compose_document(HasOne, parts(services=["api", "sender_name"], own_sender_name=True), SLOTS)
+    assert "one-time fee" not in doc and "Your own sender name" not in doc
 
     class Reseller(School):
         proposal_type = "reseller"
@@ -222,14 +288,15 @@ def pdf_text(data):
 
 
 def test_the_pdf_is_on_letterhead_and_has_the_whole_proposal():
-    doc = proposals.compose_document(School, parts(), SLOTS, sender=USER).replace("primary", "M‑Pesa primary")
+    doc = proposals.compose_document(School, parts(), SLOTS, sender=USER).replace("closing dates", "M‑Pesa dates")
     data = proposal_pdf.render(doc, proposals.facts())
     assert data.startswith(b"%PDF-1.4") and data.rstrip().endswith(b"%%EOF")
     pages, text = pdf_text(data)
-    assert pages == 2
+    assert pages in (1, 2)
     for part in ("Bulk SMS Proposal for Mwangaza Hills Academy", "PROPOSAL", "TalkSasa Communications Ltd",
-                 "Viewpark Towers, 13th Floor", "0781 000 403", "sales@talksasa.com", "Page 1 of 2", "Page 2 of 2",
-                 "ABOUT TALKSASA", "Fee reminders", "KES 0.25 per SMS", "Prices are negotiable", "M-Pesa primary"):
+                 "Viewpark Towers, 13th Floor", "0781 000 403", "sales@talksasa.com", f"Page 1 of {pages}",
+                 "ABOUT TALKSASA", "Fee reminders", "KES 0.25 per SMS", "Prices are negotiable", "M-Pesa dates",
+                 "Asha Wanjiku"):
         assert part in text, part
     assert "?" not in text.replace("[", "")   # every character could be shown
     assert b"/XObject << /Logo" in data and b"/DCTDecode" in data   # the logo from the company profile
@@ -621,3 +688,48 @@ def test_a_run_on_sentence_is_flagged():
     w = proposals.check_email("s", long, proposals.scenario("new_prospect"), True)
     assert any("break it up" in x for x in w)
     assert not any("break it up" in x for x in proposals.check_email("s", full_email(), proposals.scenario("new_prospect"), True))
+
+
+
+def page_texts(data):
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        return [p.extract_text() for p in pdf.pages]
+
+
+def body_of(page):
+    """A page's text without its letterhead (first three lines) and footer (last three)."""
+    return page.split("\n")[3:-3]
+
+
+def test_headings_and_lists_keep_with_their_first_lines():
+    # filler that puts the next heading and list near the foot of page 1, in many positions
+    for filler_lines in range(20, 42, 2):
+        doc = "# Title\n" + "\n".join(f"Filler line number {n} of the opening." for n in range(filler_lines)) + \
+              "\n\n## Pricing\nThe price per SMS depends on the size of each top-up:\n" + \
+              "\n".join(f"- Tier {n}: KES 0.{n} per SMS" for n in range(1, 6)) + "\nAfter the list.\n\n## Contact\nAsha"
+        pages = [body_of(p) for p in page_texts(proposal_pdf.render(doc, proposals.facts()))]
+        for page in pages:
+            assert page and page[-1] not in ("PRICING", "CONTACT"), (filler_lines, page[-2:])
+        where = {line: n for n, page in enumerate(pages) for line in page}
+        tiers = [where[f"• Tier {n}: KES 0.{n} per SMS"] for n in range(1, 6)]
+        assert len(set(tiers)) == 1, filler_lines                                  # the list is never split
+        assert where["PRICING"] == where["The price per SMS depends on the size of each top-up:"] == tiers[0]
+
+
+def test_a_list_too_long_for_one_page_breaks_between_items_never_inside_one():
+    doc = "# T\n## Uses\n" + "\n".join(f"- **Use {n}**: " + "a long explanation " * 12 for n in range(30))
+    pages = [body_of(p) for p in page_texts(proposal_pdf.render(doc, proposals.facts()))]
+    assert len(pages) > 1
+    for page in pages[1:]:
+        assert page[0].startswith("• Use"), page[0]                                # each page starts with a whole item
+
+
+def test_a_rate_limit_waits_as_long_as_the_provider_says():
+    import requests
+    err = requests.HTTPError("429")
+    err.response = type("R", (), {"status_code": 429, "headers": {"retry-after": "12"}})()
+    assert proposals._wait_after(err, 1) == 12
+    err.response.headers = {"retry-after": "600"}
+    assert proposals._wait_after(err, 1) == 30
+    err.response.headers = {}
+    assert proposals._wait_after(err, 2) == proposals.RETRY_SECONDS * 2

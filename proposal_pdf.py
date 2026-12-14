@@ -236,31 +236,153 @@ def render(document, facts):
               heading=str(facts.get("company") or "TalkSasa Communications Ltd"),
               site=" · ".join(x for x in (city, site) if x),
               logo=LOGO.read_bytes() if LOGO.exists() else None)
-    before_first_heading = True
+    for block in blocks(document):
+        block.place(pdf)
+    return pdf.bytes()
+
+
+# ---------------------------------------------------------------- layout in blocks
+# The text is read into blocks first (a heading, a paragraph, a whole list), so the page breaks
+# can keep things together: a heading never ends a page without its first lines, a list that
+# fits on one page is never split (with the line that introduces it, e.g. "... top-up:"), a list
+# item is never split, and a paragraph never leaves a single line at the foot of a page.
+
+ROOM = BOTTOM - TOP          # the height a fresh page has for text
+BULLET = re.compile(r"^\s*[-*•]\s+")
+NUMBERED = re.compile(r"^\s*(\d+[.)])\s+(.*)$")
+META = re.compile(r"^[A-Z][A-Za-z ]{1,24}:\s")
+
+
+class Para:
+    def __init__(self, runs, size=10.5, indent=0, lead=None, gap=4, color=INK, marker=None):
+        self.runs, self.size, self.indent, self.gap, self.color, self.marker = runs, size, indent, gap, color, marker
+        self.lead = lead or size * 1.45
+        self.lines = wrap(runs, size, RIGHT - LEFT - indent)
+
+    def height(self):
+        return len(self.lines) * self.lead + self.gap
+
+    def first(self):
+        """What must stay together at the top: two lines (all of a short paragraph)."""
+        return min(2, len(self.lines)) * self.lead + (self.gap if len(self.lines) <= 2 else 0)
+
+    def place(self, pdf):
+        pdf.room(self.first())
+        n_left = len(self.lines)
+        for n, line in enumerate(self.lines):
+            n_left = len(self.lines) - n
+            if n_left == 2:
+                pdf.room(2 * self.lead)   # never one line alone at the top of the next page
+            pdf.room(self.lead)
+            if n == 0 and self.marker:
+                text, font, mcolor = self.marker
+                pdf.text(LEFT + self.indent - 14, pdf.y + self.size, text, font, self.size, mcolor)
+            x = LEFT + self.indent
+            for text, font in line:
+                pdf.text(x, pdf.y + self.size, text, font, self.size, self.color)
+                x += width(text, font, self.size)
+            pdf.y += self.lead
+        pdf.y += self.gap
+
+
+class Item(Para):
+    """A list item: never split across pages."""
+    def first(self):
+        return self.height()
+
+    def place(self, pdf):
+        if self.height() <= ROOM:
+            pdf.room(self.height())
+        super().place(pdf)
+
+
+class Space:
+    def __init__(self, h=5):
+        self.h = h
+
+    def height(self):
+        return self.h
+
+    def first(self):
+        return 0
+
+    def place(self, pdf):
+        if pdf.y > TOP:   # no gap at the top of a page
+            pdf.y += self.h
+
+
+class Heading:
+    def __init__(self, text):
+        self.para = Para(_runs(text.upper(), "B"), size=11.5, gap=0, color=INK)
+        self.next = None
+
+    def height(self):
+        return 8 + self.para.height() + 10
+
+    def first(self):
+        return self.height() + (self.next.first() if self.next else 0)
+
+    def place(self, pdf):
+        pdf.room(self.first())   # with the first lines of what follows it
+        if pdf.y > TOP:
+            pdf.y += 8
+        self.para.place(pdf)
+        pdf.rect(LEFT, pdf.y, 34, 2.5, PURPLE)
+        pdf.rect(LEFT + 34, pdf.y, 12, 2.5, CYAN)
+        pdf.y += 10
+
+
+class Group:
+    """A list, with the paragraph that introduces it: on one page whenever it fits on one."""
+    def __init__(self, intro=None):
+        self.intro, self.items = intro, []
+
+    def height(self):
+        return (self.intro.height() if self.intro else 0) + sum(i.height() for i in self.items)
+
+    def first(self):
+        if self.height() <= ROOM - 60:
+            return self.height()
+        return (self.intro.height() if self.intro else 0) + sum(i.height() for i in self.items[:2])
+
+    def place(self, pdf):
+        pdf.room(self.first())
+        if self.intro:
+            self.intro.place(pdf)
+        for item in self.items:
+            item.place(pdf)
+
+
+def blocks(document):
+    """The document's text as blocks to place, in order."""
+    out, first_heading_seen = [], False
     for raw in (document or "").replace("\r\n", "\n").split("\n"):
         line = raw.rstrip()
         if not line.strip():
-            pdf.y += 5
-            continue
-        if line.startswith("# "):
-            pdf.room(60)
-            pdf.paragraph(_runs(line[2:].strip(), "B"), size=19, lead=24, gap=8)
+            out.append(Space())
+        elif line.startswith("# "):
+            out.append(Para(_runs(line[2:].strip(), "B"), size=19, lead=24, gap=8))
         elif line.startswith("## "):
-            before_first_heading = False
-            pdf.room(64)              # a heading never sits alone at the foot of a page
-            pdf.y += 8
-            pdf.paragraph(_runs(line[3:].strip().upper(), "B"), size=11.5, gap=0, color=INK)
-            pdf.rect(LEFT, pdf.y, 34, 2.5, PURPLE)
-            pdf.rect(LEFT + 34, pdf.y, 12, 2.5, CYAN)
-            pdf.y += 10
-        elif re.match(r"^\s*[-*•]\s+", line):
-            pdf.paragraph(_runs(re.sub(r"^\s*[-*•]\s+", "", line)), indent=16, gap=3, marker=("•", "B", PURPLE))
-        elif re.match(r"^\s*\d+[.)]\s+", line):
-            num, rest = re.match(r"^\s*(\d+[.)])\s+(.*)$", line).groups()
-            pdf.paragraph(_runs(rest), indent=16, gap=3, marker=(num, "B", PURPLE))
-        elif before_first_heading and re.match(r"^[A-Z][A-Za-z ]{1,24}:\s", line):
+            first_heading_seen = True
+            out.append(Heading(line[3:].strip()))
+        elif BULLET.match(line) or NUMBERED.match(line):
+            if BULLET.match(line):
+                item = Item(_runs(BULLET.sub("", line)), indent=16, gap=3, marker=("•", "B", PURPLE))
+            else:
+                num, rest = NUMBERED.match(line).groups()
+                item = Item(_runs(rest), indent=16, gap=3, marker=(num, "B", PURPLE))
+            if not (out and isinstance(out[-1], Group)):
+                intro = out.pop() if out and isinstance(out[-1], Para) and \
+                    "".join(t for t, _ in out[-1].runs).rstrip().endswith(":") else None
+                out.append(Group(intro))
+            out[-1].items.append(item)
+        elif not first_heading_seen and META.match(line):
             label, rest = line.split(":", 1)
-            pdf.paragraph([(label + ":", "B")] + _runs(rest), size=10, gap=1, color=INK)
+            out.append(Para([(label + ":", "B")] + _runs(rest), size=10, gap=1, color=INK))
         else:
-            pdf.paragraph(_runs(line.strip()))
-    return pdf.bytes()
+            out.append(Para(_runs(line.strip())))
+    for n, block in enumerate(out):   # each heading knows what follows it
+        if isinstance(block, Heading):
+            block.next = next((b for b in out[n + 1:] if not isinstance(b, Space)), None)
+    return out
+

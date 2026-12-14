@@ -146,7 +146,7 @@ CLICHES = ("I hope this email finds you well", "I hope you're doing well", "fast
            "leverage", "cutting-edge", "seamless", "embark", "journey", "game-changer", "game changer",
            "transform your", "unmatched", "unparalleled", "guarantee", "best-in-class", "world-class",
            "state-of-the-art", "innovative", "transformative", "robust", "comprehensive", "synergy",
-           "instant", "real-time", "quickly")
+           "instant", "real-time", "quickly", "within seconds")
 CLICHE_RE = re.compile(r"\b(" + "|".join(re.escape(w).replace("'", "['’]") for w in CLICHES) + r")", re.I)
 # Criticising the provider they have
 KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliable) than (your|their) (current )?provider|"
@@ -171,6 +171,53 @@ SIGN_OFF = re.compile(r"^(kind regards|best regards|warm regards|regards|best wi
 
 ODD_CHARS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00a0": " ",
                            "\u202f": " ", "\u2009": " ", "\u200b": ""})
+
+
+# Acronyms kept in capitals (and "Ltd" as it is written) when a company's name is tidied
+ACRONYMS = {"sacco": "SACCO", "isp": "ISP", "ngo": "NGO", "plc": "PLC", "ltd": "Ltd", "llc": "LLC", "cbo": "CBO",
+            "fosa": "FOSA", "st": "St"}
+SMALL_WORDS = {"and", "of", "the", "for", "in", "on", "at", "to", "by", "&"}
+# Speed claims taken out of the proposal's own words ("Notify members instantly" -> "Notify members")
+SPEED = re.compile(r",?\s*\b(instantly|immediately|within (a few )?(seconds|minutes)|in (a few )?seconds|in real[- ]time|"
+                   r"in no time)\b|\binstant\s+(?=[a-z])", re.I)
+# A sentence telling them what their own organisation is or does
+DESCRIBES = re.compile(r"^\s*as an?\b|\b(you|your (organisation|organization|school|sacco|company|business|team|institution))"
+                       r"\s+(are|is|run|runs|operate|operates|serve|serves|provide|provides|offer|offers|manage|manages)\b|"
+                       r"\bwith (about|around|over|some) [\d,]+", re.I)
+# Notes saying they already have a sender name, so no registration fee is shown
+HAS_SENDER_NAME = re.compile(r"\b(already|have|has|got|own)\b[^.]{0,30}\bsender ?(name|id)\b[^.]{0,20}\b(registered|in place|already)\b|"
+                             r"\b(already|have|has) (got )?(a |an |their |its |our )?(own )?(registered )?sender ?(name|id)\b|"
+                             r"\bsender ?(name|id)\b[^.]{0,30}\b(already registered|already in place|is registered)\b", re.I)
+
+
+def _tidy_part(part, first, shouty):
+    m = re.match(r"^([^A-Za-z]*)([A-Za-z][A-Za-z']*)(.*)$", part)
+    if not m:
+        return part
+    lead, core, tail = m.groups()
+    key = core.lower()
+    if key in ACRONYMS:
+        core = ACRONYMS[key]
+    elif not first and key in SMALL_WORDS:
+        core = key
+    elif not core.islower() and not core.isupper():
+        pass                                            # its own mixed case: iHub, McKenzie
+    elif core.isupper() and len(core) <= 3 and (not shouty or not re.search(r"[AEIOU]", core)):
+        pass                                            # an acronym: KCB, ABC
+    else:
+        core = core[0].upper() + core[1:].lower()
+    return lead + core + tail
+
+
+def tidy_company(name):
+    """The company's name in title case, known acronyms in capitals: "WATU CREDIT sacco ltd" -> "Watu Credit SACCO Ltd"."""
+    name = re.sub(r"\s+", " ", _plain(name or "")).strip()
+    shouty = name.upper() == name
+    words = []
+    for i, word in enumerate(name.split(" ")):
+        pieces = re.split(r"([-/])", word)
+        words.append("".join(p if p in "-/" else _tidy_part(p, i == 0 and n == 0, shouty) for n, p in enumerate(pieces)))
+    return " ".join(words)
 
 
 def _plain(text):
@@ -311,15 +358,20 @@ def compose_document(form, parts, slots, sender=None, on=None):
     f = facts()
     guide = industries()[parts["industry"]]
     audience = str(guide.get("audience") or "customers")
-    company = _clean_line(form.company, 200)
+    company = tidy_company(form.company)
     contact = _clean_line(getattr(form, "contact_name", ""), 100)
     pricing = _fact(f, "pricing")
+    said = f"{getattr(form, 'notes', '') or ''}\n{getattr(form, 'history', '') or ''}"
+    has_sender_name = bool(HAS_SENDER_NAME.search(said))
+    sc_key = getattr(form, "scenario", "") or DEFAULT_SCENARIO
     tiers = [pricing[k] for k in sorted(pricing) if re.fullmatch(r"tier_\d+", k)]
     if not tiers:
         raise ValueError("company_facts.yaml has no pricing.tier_1")
     chosen = list(parts.get("services") or [])
     if parts.get("own_sender_name") and "sender_name" not in chosen:
         chosen.append("sender_name")
+    if has_sender_name:   # they have one already: nothing to register
+        chosen = [c for c in chosen if c != "sender_name"]
     lines = [f"# Bulk SMS Proposal for {company}",
              f"Prepared for: {company}" + (f", attention {contact}" if contact else ""),
              f"Prepared by: {_fact(f, 'company')}",
@@ -327,14 +379,19 @@ def compose_document(form, parts, slots, sender=None, on=None):
              "## About TalkSasa",
              f"{_sentence(_fact(f, 'introduction'))} We are based in Nairobi. "
              f"Our clients include {_list_text(_fact(f, 'clients_we_may_name'))}.", "",
-             f"## Communicating with your {audience}"]
-    for para in parts["understanding"]:
-        lines += [para, ""]
-    lines.append(f"## How SMS could help {company}")
-    lines += [f"- **{u['title'].rstrip('.:')}**: {_sentence(u['text'])}" for u in parts["uses"]]
+             f"## How SMS could help {company}"]
+    need = need_lines(parts.get("need") or "", getattr(form, "notes", "") or "")
+    if need:
+        lines += [need, ""]
+    lines += [f"- **{u['title'].rstrip('.:')}**: {_sentence(_unhurried(u['text']))}" for u in parts["uses"]]
     if parts.get("example_sms"):
-        lines += ["", f"An example message: \"{parts['example_sms'].strip().strip(chr(34))}\""]
+        lines += ["", f"An example message: \"{_unhurried(parts['example_sms']).strip(chr(34))}\""]
     lines += ["", "## What we propose"] + [f"- {s}" for s in _service_lines(f, chosen, audience, form.proposal_type)]
+    if "provider" in sc_key:
+        lines += ["", "## Working alongside your current provider",
+                  "You can keep your current provider and use TalkSasa as a second route, for busy periods or as a "
+                  "backup. Or send part of your messages through us and compare our rates on real traffic, "
+                  "before deciding anything else."]
     steps = [_sentence(_fact(f, "setup")), f"You get {_sentence(_fact(f, 'free_test'))}"]
     if "api" in chosen or form.proposal_type == "api":
         steps.append("If you connect your own system, our team helps you with it at no cost.")
@@ -349,7 +406,7 @@ def compose_document(form, parts, slots, sender=None, on=None):
         lines.append(_sentence(pricing["reseller"].split(" - ")[0]))   # never a reseller price
     if "sender_name" in chosen:
         fees = _fact(f, "sender_id", "fees")
-        lines.append("Registering your own sender name is a one-time fee: "
+        lines.append("If you'd like your sender name registered with us: one-time fee of "
                      + _list_text(f"{v} with {k.capitalize()}" for k, v in fees.items()).replace(" one-time", "") + ".")
     if parts.get("meeting_unlikely"):
         step = "Let us know the best number to reach you on, and we'll call you at a time that suits you."
@@ -357,16 +414,11 @@ def compose_document(form, parts, slots, sender=None, on=None):
         step = (f"We'd be glad to take you through this on a short call, on {slots[0]} or {slots[1]}, "
                 "or on another day that suits you better.")
     lines += ["", "## Next steps", step, ""]
-    phones = _fact(f, "phone")
-    phones = [phones] if isinstance(phones, str) else phones
-    lines.append("## Contact")
-    if sender:
-        lines.append(f"**{sender['name']}**, {_fact(f, 'company')}")
-        reach = [p for p in ((sender.get("phone") or "").strip() or (config.SENDER_PHONE or "").strip(), sender.get("email")) if p]
-        if reach:
-            lines.append(" · ".join(reach))
-    lines += [_fact(f, "address"), " · ".join([*map(str, phones), _fact(f, "email"), _fact(f, "website")])]
-    return "\n".join(lines)
+    if sender:   # the salesperson only: the company's address and numbers are in the footer
+        lines += ["## Contact", f"**{sender['name']}**"]
+        phone = (sender.get("phone") or "").strip() or (config.SENDER_PHONE or "").strip()
+        lines += [x for x in (phone, (sender.get("email") or "").strip()) if x]
+    return "\n".join(lines).rstrip()
 
 
 def _uses_in(document):
@@ -408,7 +460,7 @@ def subject_for(sc, company, original=None):
     if sc["key"] == "followup":
         subj = (original or {}).get("subject") or f"Bulk SMS proposal for {company}"
         return subj if re.match(r"^\s*re:", subj, re.I) else "Re: " + subj
-    return str(sc.get("subject") or "Bulk SMS proposal for {company}").replace("{company}", company)
+    return str(sc.get("subject") or "Bulk SMS proposal for {company}").replace("{company}", tidy_company(company))
 
 
 # ---------------------------------------------------------------- the prompts
@@ -439,9 +491,11 @@ words: innovative, transformative, robust, comprehensive, cutting-edge, seamless
 instant, instantly, immediately, real-time. Make no claim about delivery speed or reliability.
 Describe; don't tell them what they need or must do. Keep their names and terms exactly as the notes
 write them (for example M-Pesa). Titles in sentence case.
-- "understanding": 2 short paragraphs (each at most 55 words) to them ("you", "your") on what they do,
-  who they communicate with and where SMS fits. Only what the notes say or what is plainly true of any
-  organisation like them. If the notes say little, stay general rather than invent.
+- "need": at most two short sentences to them ("you", "your") linking something they need to SMS,
+  e.g. "Fee reminders and closing dates are easier to manage when every parent gets the same message
+  on their phone." Never describe what their organisation is or does back to them ("You are a ...",
+  "As a ...", "You serve ..."), never repeat our notes, and make no claim about speed ("instantly",
+  "within seconds"). If there is nothing specific to say, return "".
 - "uses": the 3 or 4 SMS uses that fit them best, the most useful first, each
   {{"title": "2 to 5 words", "text": "one sentence, at most 28 words, on how they would use it"}}.
 - "example_sms": one SMS they could send for the first use, at most 150 characters, from them to their
@@ -455,7 +509,7 @@ write them (for example M-Pesa). Titles in sentence case.
   members or parents under their own name).
 - "meeting_unlikely": true only if the notes or what's happened so far say they are unlikely to take
   a call at a set time (too busy, no meetings, prefer to be called when convenient).
-Return ONLY JSON: {{"understanding": ["...", "..."], "uses": [{{"title": "...", "text": "..."}}],
+Return ONLY JSON: {{"need": "...", "uses": [{{"title": "...", "text": "..."}}],
 "example_sms": "...", "services": ["portal"], "own_sender_name": false, "meeting_unlikely": false}}"""
 
 
@@ -511,17 +565,27 @@ THE EMAIL:
 Return ONLY JSON: {{"body": "..."}}"""
 
 
+def _wait_after(error, attempt):
+    """How long to wait before asking again: what the provider's Retry-After says (a per-minute
+    token limit), at most 30 seconds, else RETRY_SECONDS times the attempt."""
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    try:
+        return min(30.0, max(0.0, float(headers.get("retry-after"))))
+    except (TypeError, ValueError):
+        return RETRY_SECONDS * attempt
+
+
 def _ask_json(prompt):
     """The writer model's JSON answer. A busy provider (rate limit, a 5xx) is tried again a
     couple of times, a few seconds apart, as the reply classifier does."""
-    for attempt in (1, 2, 3):
+    for attempt in (1, 2, 3, 4):
         try:
             raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
             break
         except Exception as e:
-            if attempt == 3 or not classifier.transient(e):
+            if attempt == 4 or not classifier.transient(e):
                 raise
-            time.sleep(RETRY_SECONDS * attempt)
+            time.sleep(_wait_after(e, attempt))
     return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
 
 
@@ -536,19 +600,35 @@ def proposal_parts(form, industry):
         about=_about(form, guide), audience=guide.get("audience") or "customers", focus=guide.get("focus") or "",
         uses="; ".join(guide.get("uses") or []), avoid=f"Note: {guide['avoid']}" if guide.get("avoid") else "")
     data = _ask_json(prompt)
-    understanding = [_clean_line(str(p), 500) for p in data.get("understanding") or [] if str(p).strip()][:2]
     uses = []
     for u in data.get("uses") or []:
         if isinstance(u, dict) and str(u.get("title", "")).strip() and str(u.get("text", "")).strip():
-            uses.append({"title": _clean_line(str(u["title"]), 60), "text": _clean_line(str(u["text"]), 240)})
-    if not understanding or len(uses) < 3:
-        raise ValueError("the AI's answer had no paragraph about them or fewer than 3 uses")
+            uses.append({"title": _clean_line(str(u["title"]), 60), "text": _unhurried(_clean_line(str(u["text"]), 240))})
+    if len(uses) < 3:
+        raise ValueError("the AI's answer had fewer than 3 uses")
     notes = f"{form.notes or ''}\n{getattr(form, 'history', '') or ''}"
-    return {"industry": industry, "understanding": understanding, "uses": uses[:4],
-            "example_sms": _clean_line(str(data.get("example_sms") or ""), 200),
+    return {"industry": industry, "need": need_lines(str(data.get("need") or ""), form.notes or ""), "uses": uses[:4],
+            "example_sms": _unhurried(_clean_line(str(data.get("example_sms") or ""), 200)),
             "services": [s for s in data.get("services") or [] if s in SERVICES],
             "own_sender_name": bool(data.get("own_sender_name")) or bool(OWN_NAME.search(notes)),
             "meeting_unlikely": bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))}
+
+
+def _unhurried(text):
+    """The text without speed claims."""
+    text = SPEED.sub("", text or "")
+    return re.sub(r"\s+([.,;])", r"\1", re.sub(r"[ \t]{2,}", " ", text)).strip()
+
+
+def need_lines(text, notes=""):
+    """The one or two sentences linking their need to SMS: none that describes them back to
+    them or repeats our notes, no speed claims. "" when nothing is left."""
+    keep = []
+    for sentence in re.split(r"(?<=[.!?])\s+", _clean_line(text, 600)):
+        sentence = _unhurried(sentence)
+        if sentence and not DESCRIBES.search(sentence) and not notes_echoed(sentence, notes, skip_first=False):
+            keep.append(sentence)
+    return " ".join(keep[:2])
 
 
 def _fill_slots(text, slots):
@@ -644,12 +724,13 @@ def _sentence_from(text, i):
     return text[i:] if end < 0 else text[i:end]
 
 
-def notes_echoed(body, notes):
+def notes_echoed(body, notes, skip_first=True):
     """Runs of three words from our research notes that the email repeats, e.g. "and printed
     circulars". The notes' first sentence (what kind of organisation they are) may be said back;
     the rest (how they work today) is our research."""
-    first_end = re.search(r"[.!?](\s|$)", notes or "")
-    notes = notes[first_end.end():] if first_end else ""
+    if skip_first:
+        first_end = re.search(r"[.!?](\s|$)", notes or "")
+        notes = notes[first_end.end():] if first_end else ""
     def words(text):
         return re.findall(r"[a-z0-9']+", _plain(text).lower().replace("’", "'"))
     said = " " + " ".join(words(body)) + " "
@@ -1016,6 +1097,7 @@ def _check_form(form):
         raise HTTPException(400, "Enter the recipient's email address.")
     if not (form.company or "").strip():
         raise HTTPException(400, "Enter the company's name.")
+    form.company = tidy_company(form.company)
     if len(form.company) > 200 or len(form.contact_name or "") > 100 or len(form.website or "") > 300 \
             or len(form.industry or "") > 100:
         raise HTTPException(400, "The name, company, website or industry is too long.")
@@ -1166,7 +1248,7 @@ def proposal_pdf_download(body: PdfIn, user=Depends(crm.current_user)):
         raise HTTPException(400, "There's no proposal to make a PDF of yet. Draft it or write it first.")
     if len(body.document) > 30000 or len(body.company or "") > 200:
         raise HTTPException(400, "That proposal is too long.")
-    f = proposal_file(body.company, body.document)
+    f = proposal_file(tidy_company(body.company), body.document)
     return Response(f["data"], media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{f["filename"]}"'})
 
