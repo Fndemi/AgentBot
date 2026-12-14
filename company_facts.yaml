@@ -6,13 +6,16 @@
 # A line with TODO in it is left out of every draft, numbers and all, until it is filled in
 # (take the word TODO out when you do).
 #
-# Proposal style: short and easy to read (plain words, short paragraphs, the price as a small
-# list), and always end with one clear next step: a 20-minute meeting with two times and
-# "or tell me which day suits you better", or, if a meeting is unlikely, ask for the best
-# phone number and time to call them.
+# Proposals are a PDF on letterhead plus a short email. How each industry uses SMS is in
+# proposal_industries.yaml, and how the email changes with where we are with the prospect
+# (new, spoken to, has a provider, asked for it, follow-up) in proposal_scenarios.yaml.
+# Every email ends with one clear next step: a short call at two times ("or tell me a day
+# that suits you better"), or, if a call at a set time is unlikely, the best number to reach them.
 
 company: TalkSasa Communications Ltd
 about: A Nairobi-based bulk SMS provider
+# How the emails introduce us when the prospect doesn't know us yet (one sentence, the meaning kept)
+introduction: TalkSasa Communications Ltd is a Kenyan bulk SMS provider helping businesses communicate with their customers through reliable and efficient SMS services
 website: talksasa.com
 email: sales@talksasa.com
 phone:

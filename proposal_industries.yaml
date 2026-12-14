@@ -1,0 +1,154 @@
+# How each kind of organisation uses SMS, for proposals drafted in the CRM (New proposal,
+# proposals.py). Facts about TalkSasa and prices are only ever in company_facts.yaml; this file
+# says nothing about us.
+#
+# The uses are examples for the AI to choose from, not a checklist: it picks the 3 or 4 that
+# fit what the salesperson wrote about the company, and may name a closer one of its own.
+#
+#   label:    what the Industry box shows
+#   match:    lead industries (the names in uses.yaml) and words in the Industry box, the
+#             company name or the notes that point here. The first entry that matches wins;
+#             "general" is used when none does.
+#   audience: who they would send SMS to
+#   focus:    what the proposal should be about
+#   uses:     the examples
+#   avoid:    (optional) what a proposal for them must not do
+isp:
+  label: Internet service provider (ISP)
+  match: [isp, internet service, internet provider, fibre, fiber, broadband, wifi, wi-fi, hotspot]
+  audience: subscribers
+  focus: subscriber communication and customer notifications
+  uses:
+    - subscription renewal and expiry reminders
+    - payment confirmations
+    - service interruption notices
+    - planned maintenance announcements
+    - customer account notifications
+    - new packages and offers
+school:
+  label: School or college
+  match: [school, college, driving_school, academy, university, kindergarten, nursery, institute, polytechnic, tvet]
+  audience: parents, guardians, students and staff
+  focus: a direct way to reach parents and guardians about fees, dates and announcements
+  uses:
+    - fee payment reminders and fee balance notices
+    - payment confirmations
+    - parent-teacher meeting notices
+    - academic calendar updates, opening and closing dates
+    - exam timetable notices
+    - emergency announcements
+    - school event reminders
+  avoid: Don't assume they use any particular school management system.
+sacco:
+  label: SACCO, microfinance or bank
+  match: [sacco, microfinance, chama, bank, credit union, cooperative, co-operative]
+  audience: members
+  focus: timely member communication and transaction notifications
+  uses:
+    - deposit and withdrawal notifications
+    - loan disbursement alerts
+    - loan repayment reminders and loan balance notices
+    - member account updates
+    - AGM and meeting notices
+    - OTP codes for mobile or online banking
+fintech:
+  label: Fintech or digital lender
+  match: [fintech, digital_lender, payment_provider, insurtech, insurance, lender, loan app, wallet, payments]
+  audience: customers
+  focus: OTPs, transaction alerts and customer notifications
+  uses:
+    - OTP and sign-in codes
+    - transaction alerts and payment confirmations
+    - loan application updates and disbursement notices
+    - repayment reminders
+    - account activity notifications
+  avoid: Make no claim about security or regulatory compliance.
+water:
+  label: Water company or smart metering
+  match: [water_utility, utility, payg_energy, water, smart meter, metering, prepaid meter, solar, energy]
+  audience: customers
+  focus: keeping customers informed about their bills, payments and service
+  uses:
+    - bill notifications
+    - payment confirmations
+    - outstanding balance reminders
+    - meter reading and consumption updates
+    - service interruption notices
+    - customer account updates
+logistics:
+  label: Logistics or courier
+  match: [logistics, logistics_tech, delivery_app, transport, courier, delivery, freight, shipping, parcel]
+  audience: customers and recipients
+  focus: timely updates through each step of a delivery
+  uses:
+    - dispatch and shipment notices
+    - delivery status updates
+    - delivery confirmations
+    - pickup reminders
+    - OTP codes for collection
+healthcare:
+  label: Hospital, clinic or pharmacy
+  match: [health, healthtech, hospital, clinic, pharmacy, medical, dental, laboratory]
+  audience: patients
+  focus: appointment reminders and general patient communication
+  uses:
+    - appointment reminders and confirmations
+    - follow-up visit reminders
+    - payment notifications
+    - general announcements and service updates
+  avoid: No medical details in any example message, only times, places and reference numbers.
+hospitality:
+  label: Hotel, restaurant or events
+  match: [hospitality, events, events_ticketing, hotel, lodge, resort, restaurant, guest house, venue]
+  audience: guests
+  focus: bookings and guest updates
+  uses:
+    - booking confirmations
+    - reservation reminders
+    - check-in details
+    - guest updates
+    - offers and event announcements
+retail:
+  label: Retail or e-commerce
+  match: [retail, ecommerce, e-commerce, shop, store, supermarket, online store, marketplace]
+  audience: customers
+  focus: orders, payments, deliveries and customer loyalty
+  uses:
+    - order confirmations
+    - payment notifications
+    - delivery updates
+    - loyalty points notices
+    - offers and promotions
+church:
+  label: Church or religious organisation
+  match: [church, ministry, parish, mosque, fellowship, diocese, ngo]
+  audience: members and congregants
+  focus: keeping members informed about services, events and meetings
+  uses:
+    - service announcements
+    - event reminders
+    - meeting notices
+    - contribution and fundraising reminders
+    - important updates
+real_estate:
+  label: Real estate or property management
+  match: [real_estate, proptech, property, landlord, rental, estate, apartments]
+  audience: tenants
+  focus: rent, payments and tenant notices
+  uses:
+    - rent reminders
+    - payment confirmations
+    - maintenance notices
+    - tenant announcements
+    - meeting reminders
+general:
+  label: SaaS or other business
+  match: [saas, software_vendor, software_agency, tech_startup, hr_payroll, edtech, software]
+  audience: customers or users
+  focus: verification, account and transaction messages
+  uses:
+    - user verification and OTP codes
+    - transaction notifications
+    - subscription reminders
+    - account updates
+    - product announcements

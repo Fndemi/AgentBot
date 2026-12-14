@@ -213,6 +213,7 @@ def ensure_schema():
             c.execute("INSERT INTO crm_migrations (name) VALUES ('review_all_replies')")
         import proposals
         c.executescript(proposals.SCHEMA)
+        proposals.migrate(c)
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (now_utc(),))
 
 

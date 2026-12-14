@@ -1,16 +1,19 @@
-"""New proposal, in the CRM (admin and sales): a short proposal email to one organisation,
-drafted by the AI from the form and company_facts.yaml alone, edited by a person and sent only
-when they press Send.
+"""New proposal, in the CRM (admin and sales): a proposal document (a PDF on letterhead,
+proposal_pdf.py) and the short email that goes with it, to one organisation, drafted by the AI
+from the form, proposal_industries.yaml, proposal_scenarios.yaml and company_facts.yaml alone,
+edited by a person and sent only when they press Send.
 
-Draft: WRITER_MODEL (on Groq; the local model with Ollama) writes the subject and text from
-the form (recipient, contact name, company, website, proposal type, notes) and the facts in
-company_facts.yaml, and nothing else. Every number in the draft that isn't in that file is
-listed, and highlighted on the page, for the sender to check.
+Draft: WRITER_MODEL (on Groq; the local model with Ollama) writes only the parts about them (who
+they communicate with, the SMS uses that fit, the middle of the email); everything about TalkSasa
+comes from company_facts.yaml as it is. Every number in either text that isn't in that file is
+listed, and highlighted on the page, and the email is checked for tone, length, the next step and
+what the scenario allows (docs/proposal_spec.md).
 
 Send: from the sender's own mailbox when their CRM email has an entry in CRM_MAILBOXES
 (mailboxes.py), signed with their name; otherwise from CRM_FROM_EMAIL as "<name> from TalkSasa"
-with Reply-To their own address. Cc CRM_CC_EMAIL. The company profile PDF can be attached.
-CRM_DRY_RUN=true records the proposal but sends nothing.
+with Reply-To their own address. Cc CRM_CC_EMAIL. The proposal PDF is attached (a follow-up goes
+as a reply in the earlier proposal's thread, without it unless ticked); the company profile PDF
+can be too. CRM_DRY_RUN=true records the proposal but sends nothing.
 
 Records: the proposal is saved on the lead (made if neither its address nor its domain is
 known, linked if one is), the lead is assigned to the sender, the lead's history says so, and
@@ -108,44 +111,66 @@ def warnings_for(subject, body, known=None, facts=None):
 
 
 # ---------------------------------------------------------------- the draft
-# Every draft has the same simple shape, short enough to read in a minute. The AI writes only what
-# depends on the form notes (why we're writing, and 3-4 ways SMS would help them) and says whether
-# they need their own sender name and whether a meeting is unlikely. Everything about TalkSasa
-# (who we are, what you get, the prices, getting started) is taken from company_facts.yaml as it
-# is, so a draft can't state a price, client or feature the file doesn't have. Reseller prices
-# are never quoted.
+# A proposal is two pieces of writing: the proposal itself (a document, sent as a PDF on
+# letterhead, proposal_pdf.py) and a short email that goes with it. The AI writes only what
+# depends on the organisation and where we are with them; everything about TalkSasa (who we
+# are, what we offer, the prices, getting started, how to reach us) is taken from
+# company_facts.yaml as it is, so a draft can't state a price, client or feature the file
+# doesn't have. Reseller prices are never quoted.
+#
+# What the AI is told about the organisation's industry comes from proposal_industries.yaml, and
+# about where we are with them (new, spoken to, has a provider, asked for it, follow-up) from
+# proposal_scenarios.yaml: both can be edited without touching the code. Every email ends with
+# one next step: a short call at two times, or the best number to reach them.
 
+INDUSTRIES_PATH = HERE / "proposal_industries.yaml"
+SCENARIOS_PATH = HERE / "proposal_scenarios.yaml"
+DEFAULT_SCENARIO = "new_prospect"
 MEETING_MINUTES = 20
 # Numbers the fixed parts of a draft use that aren't facts: the meeting length and the steps
-LAYOUT_NUMBERS = {str(MEETING_MINUTES), "1", "2", "3"}
+LAYOUT_NUMBERS = {str(MEETING_MINUTES), "1", "2", "3", "4"}
 UNLIKELY_MEETING = re.compile(r"\b(won'?t|will not|unlikely to|doesn'?t want to|does not want to|not keen to|no time to|"
                               r"can'?t|cannot|prefers? not to)\s+(meet|a meeting|meetings)\b|\bno meetings?\b|"
                               r"\b(prefers?|rather have|wants?) a (phone )?call\b|\bcall (him|her|them) instead\b|\btoo busy\b",
                               re.I)
 OWN_NAME = re.compile(r"\b(own|their|its|our|his|her) (sender ?(name|id)|name)\b|\bsender ?(name|id)\b|\bbrand(ed)?\b", re.I)
+SERVICES = ("portal", "api", "otp", "sender_name", "reseller")
+RETRY_SECONDS = 8            # wait before asking the AI again after a rate limit (x1, then x2)
 
-PROMPT = """You help write a short proposal email from TalkSasa, a Kenyan bulk SMS company, to one organisation.
-Write only the parts below, from our salesperson's notes. The rest of the email (who TalkSasa is,
-what they get, prices, how to start) is written already, so say NOTHING about TalkSasa yourself.
+# What no email or proposal from us says. "I hope ..." openers are taken out of a draft; the
+# rest are flagged for the sender.
+OPENERS = re.compile(r"[^.!?\n]*\bI (hope|trust) (that )?(this (e-?mail|message|note) finds you|you(['’]re| are) (doing )?(well|good|fine)|"
+                     r"all is well)[^.!?\n]*[.!?]?[ \t]*", re.I)
+CLICHES = ("I hope this email finds you well", "I hope you're doing well", "fast-paced", "digital landscape",
+           "thrilled", "excited to", "delighted to", "revolutionise", "revolutionize", "revolutionary", "unlock",
+           "leverage", "cutting-edge", "seamless", "embark", "journey", "game-changer", "game changer",
+           "transform your", "unmatched", "unparalleled", "guarantee", "best-in-class", "world-class",
+           "state-of-the-art", "innovative", "transformative", "robust", "comprehensive", "synergy",
+           "instant", "real-time")
+CLICHE_RE = re.compile(r"\b(" + "|".join(re.escape(w).replace("'", "['’]") for w in CLICHES) + r")", re.I)
+# Criticising the provider they have
+KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliable) than (your|their) (current )?provider|"
+                    r"unlike your (current )?provider|problems? with your (current )?provider|"
+                    r"(poor|bad|unreliable|disappointing) (service|delivery|provider)|frustrat", re.I)
+# Introducing TalkSasa to someone who knows us already
+INTRO = re.compile(r"\bTalkSasa( Communications)?( Ltd)?,? (is|are) an?\b|\ban? (Kenyan|Nairobi-based) bulk SMS provider\b|"
+                   r"\b(writing|reaching out) (to you )?from TalkSasa\b", re.I)
+# "I see Acme runs / uses / serves ...": our research read back to them
+PARROT = re.compile(r"\bI (see|noticed) (that )?\S+( \S+){0,4} (runs|serves|uses|has|relies|chases|talks)\b", re.I)
+NEXT_STEP = re.compile(r"\b(call|meet|meeting|chat|number to reach|phone number|best number)\b", re.I)
 
-THE ORGANISATION:
-Company: {company}
-Website: {website}
-What the proposal is about: {kind}
-Notes on the company and what it needs: \"\"\"{notes}\"\"\"
 
-Write:
-- "why": one or two short sentences, to them ("you", "your"), on why we're writing, from the notes. Plain and warm, no hype, no exclamation marks.
-- "uses": 3 or 4 ways SMS would help them, each one short line (at most 14 words), specific to their notes. No prices, no TalkSasa features.
-- "own_sender_name": true only if the notes say they want messages to show their own name (a sender name or sender ID).
-- "meeting_unlikely": true only if the notes say they are unlikely to meet (busy, prefer a phone call, no meetings).
+ODD_CHARS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00a0": " ",
+                           "\u202f": " ", "\u2009": " ", "\u200b": ""})
 
-Never invent anything about them that the notes don't say, and never mention a price, discount or client.
-Return ONLY JSON: {{"why": "...", "uses": ["...", "..."], "own_sender_name": false, "meeting_unlikely": false}}"""
+
+def _plain(text):
+    """The AI's text with the look-alike hyphens and spaces it likes made ordinary ones."""
+    return (text or "").translate(ODD_CHARS)
 
 
 def _clean_line(value, limit):
-    return re.sub(r"\s+", " ", (value or "")).strip()[:limit]
+    return re.sub(r"\s+", " ", _plain(value)).strip()[:limit]
 
 
 def facts():
@@ -167,87 +192,440 @@ def _sentence(text):
     return text if text.endswith((".", "!", "?")) else text + "."
 
 
+def _lower_first(text):
+    text = str(text).strip()
+    return text[:1].lower() + text[1:]
+
+
 def _list_text(items):
     items = [str(i) for i in items]
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _yaml(path):
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{Path(path).name} isn't a list of entries")
+    return data
+
+
+def industries():
+    return _yaml(INDUSTRIES_PATH)
+
+
+def scenarios():
+    return _yaml(SCENARIOS_PATH)
+
+
+def scenario(key):
+    """The scenario's entry in proposal_scenarios.yaml, with its key."""
+    all_ = scenarios()
+    key = key or DEFAULT_SCENARIO
+    if key not in all_:
+        raise ValueError(f"no scenario {key!r} in proposal_scenarios.yaml")
+    return {"key": key, **all_[key]}
+
+
+def industry_for(*texts):
+    """The proposal_industries.yaml key for the first text that names one (the Industry box, the
+    lead's industry, the company's name, the notes), else "general"."""
+    guide = industries()
+    for text in texts:
+        t = (text or "").strip().lower()
+        if not t:
+            continue
+        if t in guide:
+            return t
+        for key, entry in guide.items():
+            if t == str(entry.get("label", "")).lower():
+                return key
+        for key, entry in guide.items():
+            for word in entry.get("match") or []:
+                pattern = re.escape(str(word).lower()).replace("_", "[ _]").replace(r"\ ", r"[ _]")
+                if re.search(r"(?<![a-z])" + pattern + r"(?![a-z])", t):
+                    return key
+    return "general" if "general" in guide else next(iter(guide))
+
+
 def slots_for(to):
-    """The two meeting times offered (as the bot's own emails offer them), the same for one recipient on one day."""
+    """The two call times offered (as the bot's own emails offer them), the same for one recipient on one day."""
     import rotation
     return rotation.slots(f"proposal:{(to or '').lower()}", 1)
 
 
-def known_numbers(slot_texts=()):
-    """Numbers a draft may use without a highlight: the facts', the layout's and the meeting times'."""
+def today_text(on=None):
+    import rotation
+    day = on or rotation.today()
+    return f"{day.day} {day.strftime('%B')} {day.year}"
+
+
+def known_numbers(slot_texts=(), extra=()):
+    """Numbers a draft may use without a highlight: the facts', the layout's, the call times',
+    and any extra text's (the date, the sender's phone)."""
     known = fact_numbers() | LAYOUT_NUMBERS
-    for text in slot_texts:
+    for text in list(slot_texts) + list(extra):
         known |= set(numbers_in(text))
     return known
 
 
-def compose(form, why, uses, own_sender_name, meeting_unlikely, slots):
-    """The draft's subject and text, in the default shape, from the AI's parts and the facts file."""
+def first_name(form):
+    contact = _clean_line(getattr(form, "contact_name", ""), 100)
+    return contact.split(" ")[0] if contact else ""
+
+
+def next_step(slots, unlikely):
+    """The one next step every email ends with."""
+    if unlikely:
+        return "What's the best number to reach you on? I'll keep the call short."
+    return (f"Would you have time for a short call on {slots[0]} or {slots[1]}? "
+            "If neither suits you, just tell me a day that suits you better.")
+
+
+def _service_lines(f, chosen, audience, kind):
+    services = _fact(f, "services")
+    portal = services[0]
+    portal_extras = portal[portal.find("(") + 1:portal.rfind(")")] if "(" in portal else ""
+    own_name = re.sub(r"^We register your own sender name with each network, ", "", _fact(f, "sender_id", "own_name"))
+    text = {
+        "portal": f"**Web portal**: send to your {audience} from your browser"
+                  + (f" ({portal_extras})." if portal_extras else "."),
+        "api": f"**SMS API**: {re.sub(r'^An SMS API [(]REST[)]', 'a REST API', services[1])}. {_sentence(_fact(f, 'api'))}",
+        "otp": f"**Alerts and OTP codes**: {_lower_first(services[2])}.",
+        "sender_name": f"**Your own sender name**: we register your name with each network, {own_name}. "
+                       f"Every account also comes with {_lower_first(_sentence(_fact(f, 'sender_id', 'generic')))}",
+        "reseller": f"**Reseller account**: {_lower_first(next(s for s in services if s.lower().startswith('reseller')))}.",
+    }
+    order = [k for k in chosen if k in text]
+    if kind == "reseller" and "reseller" not in order:
+        order.append("reseller")
+    if kind == "api" and "api" not in order:
+        order.insert(0, "api")
+    if not order:
+        order = ["portal", "api"]
+    return [text[k] for k in dict.fromkeys(order)] + [f"**Support**: {_lower_first(_fact(f, 'support'))}."]
+
+
+def compose_document(form, parts, slots, sender=None, on=None):
+    """The proposal document's text (see proposal_pdf.py for its layout), from the AI's parts and the facts file."""
     f = facts()
-    contact = _clean_line(form.contact_name, 100)
-    first = contact.split(" ")[0] if contact else ""
+    guide = industries()[parts["industry"]]
+    audience = str(guide.get("audience") or "customers")
     company = _clean_line(form.company, 200)
-    portal = _fact(f, "services")[0]
-    portal_extras = portal[portal.find("("):] if "(" in portal else ""
+    contact = _clean_line(getattr(form, "contact_name", ""), 100)
     pricing = _fact(f, "pricing")
-    own_name = _fact(f, "sender_id", "own_name")
-    own_name = re.sub(r"^We register your own sender name with each network, ", "", own_name)
-    fees = _fact(f, "sender_id", "fees")
-    get = [f"A web portal to send to your customers, members or staff {portal_extras}".rstrip(),
-           f"An SMS API with delivery reports, and {_fact(f, 'api')[0].lower() + _fact(f, 'api')[1:]}",
-           f"Your own sender name, {own_name}",
-           _fact(f, "support")]
-    if form.proposal_type == "reseller":
-        get.insert(2, next(s for s in _fact(f, "services") if s.lower().startswith("reseller")))
     tiers = [pricing[k] for k in sorted(pricing) if re.fullmatch(r"tier_\d+", k)]
     if not tiers:
         raise ValueError("company_facts.yaml has no pricing.tier_1")
-    lines = [f"Hello {first}," if first else "Hello,", "",
-             why.strip(), "",
-             f"TalkSasa is {_fact(f, 'about')[0].lower() + _fact(f, 'about')[1:]}. "
+    chosen = list(parts.get("services") or [])
+    if parts.get("own_sender_name") and "sender_name" not in chosen:
+        chosen.append("sender_name")
+    lines = [f"# Bulk SMS Proposal for {company}",
+             f"Prepared for: {company}" + (f", attention {contact}" if contact else ""),
+             f"Prepared by: {_fact(f, 'company')}",
+             f"Date: {today_text(on)}", "",
+             "## About TalkSasa",
+             f"{_sentence(_fact(f, 'introduction'))} We are based in Nairobi. "
              f"Our clients include {_list_text(_fact(f, 'clients_we_may_name'))}.", "",
-             "SMS could help you:"] + [f"- {u.strip().rstrip('.')}" for u in uses] + ["",
-             "What you get:"] + [f"- {g}" for g in get] + ["",
-             f"Pricing ({pricing['rule'][0].lower() + pricing['rule'][1:]}):" if pricing.get("rule") else "Pricing:"] \
-        + [f"- {t}" for t in tiers] \
-        + [f"{_sentence(_fact(f, 'pricing', 'negotiable'))} {_sentence(_fact(f, 'credits'))}"]
+             f"## Communicating with your {audience}"]
+    for para in parts["understanding"]:
+        lines += [para, ""]
+    lines.append(f"## How SMS could help {company}")
+    lines += [f"- **{u['title'].rstrip('.:')}**: {_sentence(u['text'])}" for u in parts["uses"]]
+    if parts.get("example_sms"):
+        lines += ["", f"An example message: \"{parts['example_sms'].strip().strip(chr(34))}\""]
+    lines += ["", "## What we propose"] + [f"- {s}" for s in _service_lines(f, chosen, audience, form.proposal_type)]
+    steps = [_sentence(_fact(f, "setup")), f"You get {_sentence(_fact(f, 'free_test'))}"]
+    if "api" in chosen or form.proposal_type == "api":
+        steps.append("If you connect your own system, our team helps you with it at no cost.")
+    steps.append("You go live.")
+    lines += ["", "## Getting started"] + [f"{n}. {s}" for n, s in enumerate(steps, 1)]
+    lines += ["", "## Pricing",
+              (f"{_sentence(pricing['rule'])[:-1]}:" if pricing.get("rule") else "Our prices per SMS:")]
+    lines += [f"- {t}" for t in tiers]
+    lines.append(f"{_sentence(_fact(f, 'pricing', 'negotiable'))} {_sentence(_fact(f, 'credits'))} "
+                 f"You can pay by {_fact(f, 'payment')}.")
     if form.proposal_type == "reseller" and pricing.get("reseller"):
         lines.append(_sentence(pricing["reseller"].split(" - ")[0]))   # never a reseller price
-    if own_sender_name:
+    if "sender_name" in chosen:
+        fees = _fact(f, "sender_id", "fees")
         lines.append("Registering your own sender name is a one-time fee: "
                      + _list_text(f"{v} with {k.capitalize()}" for k, v in fees.items()).replace(" one-time", "") + ".")
-    lines += ["", "Getting started:",
-              f"1. {_sentence(_fact(f, 'setup'))}",
-              f"2. You get {_sentence(_fact(f, 'free_test'))}",
-              "3. You go live.", ""]
-    if meeting_unlikely:
-        lines.append("What's the best phone number and time to call you? I'll keep it short.")
+    if parts.get("meeting_unlikely"):
+        step = "Let us know the best number to reach you on, and we'll call you at a time that suits you."
     else:
-        lines.append(f"Could we meet for {MEETING_MINUTES} minutes on {slots[0]} or {slots[1]}? "
-                     "If neither works, just tell me which day suits you better.")
-    return {"subject": f"Bulk SMS proposal for {company}", "body": "\n".join(lines)}
+        step = (f"We'd be glad to take you through this on a short call, on {slots[0]} or {slots[1]}, "
+                "or on another day that suits you better.")
+    lines += ["", "## Next steps", step, ""]
+    phones = _fact(f, "phone")
+    phones = [phones] if isinstance(phones, str) else phones
+    lines.append("## Contact")
+    if sender:
+        lines.append(f"**{sender['name']}**, {_fact(f, 'company')}")
+        reach = [p for p in ((sender.get("phone") or "").strip() or (config.SENDER_PHONE or "").strip(), sender.get("email")) if p]
+        if reach:
+            lines.append(" · ".join(reach))
+    lines += [_fact(f, "address"), " · ".join([*map(str, phones), _fact(f, "email"), _fact(f, "website")])]
+    return "\n".join(lines)
 
 
-def draft(form):
-    """{"subject", "body", "slots"}: the default proposal, its notes-specific parts written by WRITER_MODEL."""
-    notes = (form.notes or "").strip()[:3000]
-    prompt = PROMPT.format(company=_clean_line(form.company, 200), website=_clean_line(form.website, 200) or "(not given)",
-                           kind=TYPES[form.proposal_type], notes=notes or "(none)")
-    raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
-    data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    why = _clean_line(str(data.get("why", "")), 400)
-    uses = [_clean_line(str(u), 160) for u in data.get("uses") or [] if str(u).strip()][:4]
-    if not why or len(uses) < 3:
-        raise ValueError("the AI's answer had no reason for writing or fewer than 3 uses")
-    own_name = bool(data.get("own_sender_name")) or bool(OWN_NAME.search(notes))
-    unlikely = bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))
-    slots = slots_for(form.to)
-    return {**compose(form, why, uses, own_name, unlikely, slots), "slots": list(slots)}
+def _uses_in(document):
+    """The use titles in a proposal document: "- **Fee reminders**: ..." -> "Fee reminders"."""
+    return re.findall(r"^- \*\*([^*]+)\*\*:", document or "", re.M)[:4]
+
+
+def compose_email(form, middle, slots, unlikely):
+    """The email: greeting, the AI's middle part, the next step, the sign-off (the signature is added when it's sent)."""
+    first = first_name(form)
+    middle = OPENERS.sub("", (middle or "").replace("\r\n", "\n")).strip()
+    middle = re.sub(r"\n{3,}", "\n\n", middle)
+    return "\n".join([f"Hello {first}," if first else "Hello,", "", middle, "",
+                      next_step(slots, unlikely), "", "Kind regards,"])
+
+
+def subject_for(sc, company, original=None):
+    if sc["key"] == "followup":
+        subj = (original or {}).get("subject") or f"Bulk SMS proposal for {company}"
+        return subj if re.match(r"^\s*re:", subj, re.I) else "Re: " + subj
+    return str(sc.get("subject") or "Bulk SMS proposal for {company}").replace("{company}", company)
+
+
+# ---------------------------------------------------------------- the prompts
+
+def _about(form, guide):
+    return (f"Company: {_clean_line(form.company, 200)}\n"
+            f"Website: {_clean_line(form.website, 200) or '(not given)'}\n"
+            f"Industry: {guide.get('label')}\n"
+            f"About them, from our salesperson: \"\"\"{(form.notes or '').strip()[:3000] or '(nothing yet)'}\"\"\"\n"
+            f"What's happened so far with them: \"\"\"{(getattr(form, 'history', '') or '').strip()[:3000] or '(nothing)'}\"\"\"")
+
+
+PROPOSAL_PROMPT = """You help write a bulk SMS proposal from TalkSasa, a Kenyan bulk SMS provider, to one organisation.
+You write only the parts about THEM. Everything about TalkSasa (who we are, services, prices, how to
+start) is written already from our facts file, so say nothing about TalkSasa, prices or clients.
+
+THE ORGANISATION (use only this; never invent facts about them, such as how many customers or branches
+they have, the systems they use or problems they have):
+{about}
+
+HOW ORGANISATIONS LIKE THIS USE SMS (examples to choose from, not a checklist):
+They send SMS to: {audience}. A proposal for them is about: {focus}.
+Examples: {uses}
+{avoid}
+
+Write in plain professional English: short sentences, no hype, no exclamation marks, none of these
+words: innovative, transformative, robust, comprehensive, cutting-edge, seamless, revolutionary, leverage,
+instant, instantly, immediately, real-time. Make no claim about delivery speed or reliability.
+Describe; don't tell them what they need or must do. Keep their names and terms exactly as the notes
+write them (for example M-Pesa). Titles in sentence case.
+- "understanding": 2 short paragraphs (each at most 55 words) to them ("you", "your") on what they do,
+  who they communicate with and where SMS fits. Only what the notes say or what is plainly true of any
+  organisation like them. If the notes say little, stay general rather than invent.
+- "uses": the 3 or 4 SMS uses that fit them best, the most useful first, each
+  {{"title": "2 to 5 words", "text": "one sentence, at most 28 words, on how they would use it"}}.
+- "example_sms": one SMS they could send for the first use, at most 150 characters, from them to their
+  {audience}, with [square-bracket placeholders] for names, amounts, dates and codes, and no real figures.
+  It must not ask the reader to reply to the SMS, dial a code or open a link, nor mention penalties,
+  late fees or rules the notes don't mention.
+- "services": which of these to propose, in order, only those that fit them: "portal" (sending from a
+  web portal), "api" (their own system sends messages), "otp" (OTP codes and transaction alerts),
+  "sender_name" (messages show their own name), "reseller" (only if they sell SMS to their own clients).
+- "own_sender_name": true if their own name on the messages clearly matters (they write to customers,
+  members or parents under their own name).
+- "meeting_unlikely": true only if the notes or what's happened so far say they are unlikely to take
+  a call at a set time (too busy, no meetings, prefer to be called when convenient).
+Return ONLY JSON: {{"understanding": ["...", "..."], "uses": [{{"title": "...", "text": "..."}}],
+"example_sms": "...", "services": ["portal"], "own_sender_name": false, "meeting_unlikely": false}}"""
+
+
+EMAIL_PROMPT = """You write the email that goes with a bulk SMS proposal from {sender} at TalkSasa to {to_whom}.
+It must read as if a real salesperson took a few minutes to write it: plain, warm, professional,
+short sentences, nothing that sounds like marketing copy.
+
+THE ORGANISATION:
+{about}
+
+WHERE WE ARE WITH THEM: {label}
+{guidance}
+What's happened so far wins over this where the two disagree (for example, if it says they agreed
+to receive a proposal, this is sharing a proposal, not a cold introduction).
+{intro}
+SMS uses that fit them (mention one or two at most, in your own words): {uses}
+{attachment}
+
+An example of the kind of email meant (its tone and length, not words to copy):
+\"\"\"{example}\"\"\"
+
+Rules:
+- Write ONLY the middle of the email: no greeting, no "Kind regards", no signature, and don't ask for
+  a call or a meeting (we add the greeting and one next step ourselves).
+- 45 to 100 words, in 2 or 3 short paragraphs.
+- Never open with "I hope you're doing well", "I hope this email finds you well" or anything like it.
+  Start with the point.
+- No hype: not "thrilled", "excited", "delighted", "revolutionise", "unlock", "leverage", "seamless",
+  "cutting-edge", "innovative", "transformative", "robust", "comprehensive", "instantly". No exclamation marks.
+- No prices, figures, client names, discounts or claims about speed, uptime or being better than anyone.
+- Never criticise their current SMS provider or suggest it isn't working.
+- Don't repeat our notes back to them or describe how they work today: that is our own research.
+  At most one short, natural remark about what they do.
+- Never invent anything about them, or about a conversation, that isn't written above, and don't
+  say when anything happened (no "earlier this week", "last month").
+Return ONLY JSON: {{"body": "..."}}"""
+
+
+def _ask_json(prompt):
+    """The writer model's JSON answer. A busy provider (rate limit, a 5xx) is tried again a
+    couple of times, a few seconds apart, as the reply classifier does."""
+    for attempt in (1, 2, 3):
+        try:
+            raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
+            break
+        except Exception as e:
+            if attempt == 3 or not classifier.transient(e):
+                raise
+            time.sleep(RETRY_SECONDS * attempt)
+    return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+
+
+def _industry_key(form, lead_industry=""):
+    return industry_for(getattr(form, "industry", ""), lead_industry, form.company, form.notes)
+
+
+def proposal_parts(form, industry):
+    """What the AI writes for the proposal document, checked."""
+    guide = industries()[industry]
+    prompt = PROPOSAL_PROMPT.format(
+        about=_about(form, guide), audience=guide.get("audience") or "customers", focus=guide.get("focus") or "",
+        uses="; ".join(guide.get("uses") or []), avoid=f"Note: {guide['avoid']}" if guide.get("avoid") else "")
+    data = _ask_json(prompt)
+    understanding = [_clean_line(str(p), 500) for p in data.get("understanding") or [] if str(p).strip()][:2]
+    uses = []
+    for u in data.get("uses") or []:
+        if isinstance(u, dict) and str(u.get("title", "")).strip() and str(u.get("text", "")).strip():
+            uses.append({"title": _clean_line(str(u["title"]), 60), "text": _clean_line(str(u["text"]), 240)})
+    if not understanding or len(uses) < 3:
+        raise ValueError("the AI's answer had no paragraph about them or fewer than 3 uses")
+    notes = f"{form.notes or ''}\n{getattr(form, 'history', '') or ''}"
+    return {"industry": industry, "understanding": understanding, "uses": uses[:4],
+            "example_sms": _clean_line(str(data.get("example_sms") or ""), 200),
+            "services": [s for s in data.get("services") or [] if s in SERVICES],
+            "own_sender_name": bool(data.get("own_sender_name")) or bool(OWN_NAME.search(notes)),
+            "meeting_unlikely": bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))}
+
+
+def email_middle(form, industry, sc, uses, sender_name, attach, original=None, problems=()):
+    """The middle of the email, as the AI writes it for this scenario. With problems (what the
+    checks found in its last try), it is asked to write it again without them."""
+    f = facts()
+    guide = industries()[industry]
+    contact = _clean_line(getattr(form, "contact_name", ""), 100)
+    if sc.get("knows_us"):
+        intro = "They already know TalkSasa: don't introduce us or describe the company.\n"
+    else:
+        intro = ("Introduce TalkSasa in one sentence, keeping the meaning of: "
+                 f"\"{_sentence(_fact(f, 'introduction'))}\" Never more than that one sentence about us.\n")
+    if sc["key"] == "followup":
+        when = (original or {}).get("sent_on") or "earlier"
+        attachment = (f"This goes as a reply under our proposal email of {when} (subject: \"{(original or {}).get('subject', '')}\"). "
+                      + ("The proposal is attached again for convenience." if attach else "The proposal is NOT attached again."))
+    elif attach:
+        attachment = "The proposal is attached as a PDF: refer to it naturally (\"I've attached ...\")."
+    else:
+        attachment = "Nothing is attached to this email."
+    prompt = EMAIL_PROMPT.format(
+        sender=sender_name or "our salesperson",
+        to_whom=f"{contact} at {_clean_line(form.company, 200)}" if contact else f"someone at {_clean_line(form.company, 200)}",
+        about=_about(form, guide), label=sc.get("label"), guidance=str(sc.get("guidance") or "").strip(), intro=intro,
+        uses="; ".join(uses or guide.get("uses") or []), attachment=attachment, example=str(sc.get("example") or "").strip())
+    if problems:
+        prompt += ("\n\nYour last try had these problems; write it again without them:\n"
+                   + "\n".join(f"- {p}" for p in problems))
+    middle = _clean_text(str(_ask_json(prompt).get("body") or ""), 2000)
+    if len(middle.split()) < 15:
+        raise ValueError("the AI's email was empty or too short")
+    return middle
+
+
+def _clean_text(text, limit):
+    text = _plain(text).replace("\r\n", "\n").replace("\\n", "\n").strip()
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text)[:limit]
+
+
+# ---------------------------------------------------------------- checks
+
+def check_email(subject, body, sc, attach=False):
+    """What the sender should look at in the email before sending it."""
+    out = []
+    text = f"{subject}\n{body}"
+    words = len(re.findall(r"[A-Za-z0-9'’]+", body))
+    if not 60 <= words <= 170:
+        out.append(f"The email is {words} words long: about 80 to 150 reads best.")
+    cliches = sorted({m.group(0).lower() for m in CLICHE_RE.finditer(text)})
+    if cliches or OPENERS.search(body):
+        out.append("Reads like marketing copy: " + ", ".join(f'"{c}"' for c in cliches or ["I hope ..."]) + ".")
+    if "!" in body:
+        out.append("Take out the exclamation marks.")
+    if sc.get("knows_us") and INTRO.search(body):
+        out.append("They already know TalkSasa, but the email introduces us again.")
+    if "provider" in sc["key"] and KNOCKS.search(body):
+        out.append("Don't criticise their current provider.")
+    paragraphs = [p for p in re.split(r"\n\s*\n", body.strip()) if p.strip() and not re.match(r"^(kind )?regards,?$", p.strip(), re.I)]
+    if not paragraphs or not NEXT_STEP.search(" ".join(paragraphs[-2:])):
+        out.append("End with one next step: a short call at two times, or the best number to reach them.")
+    if attach and sc["key"] != "followup" and not re.search(r"\b(attach|attached|enclosed|proposal)\b", body, re.I):
+        out.append("The proposal is attached, but the email doesn't say so.")
+    return out
+
+
+def email_problems(subject, body, sc, attach, known):
+    """What the checks find in a drafted email, put for the AI to fix: the wording checks, and
+    any figure in it (the email has none: prices and numbers are for the proposal)."""
+    out = [w for w in check_email(subject, body, sc, attach) if "next step" not in w]
+    figures = unknown_numbers(body, known)
+    if figures:
+        out.append("It has figures (" + ", ".join(figures) + "). Leave every figure out of the email.")
+    if PARROT.search(body):
+        out.append("It repeats our research notes back to them. Make one short remark about what they do at most.")
+    return out
+
+
+def check_document(text):
+    """What the sender should look at in the proposal document before sending it."""
+    cliches = sorted({m.group(0).lower() for m in CLICHE_RE.finditer(text or "")})
+    return ["Reads like marketing copy: " + ", ".join(f'"{c}"' for c in cliches) + "."] if cliches else []
+
+
+def draft(form, user=None, part="both", lead_industry="", original=None):
+    """The proposal document and its email, either or both, as the AI and the facts file make them.
+    {"document", "subject", "body", "slots", "industry", "scenario", "attach", ...}."""
+    sc = scenario(getattr(form, "scenario", "") or DEFAULT_SCENARIO)
+    industry = _industry_key(form, lead_industry)
+    slots = list(slots_for(form.to))
+    company = _clean_line(form.company, 200)
+    out = {"slots": slots, "industry": industry, "industry_label": industries()[industry].get("label"),
+           "scenario": sc["key"], "attach": bool(sc.get("attach"))}
+    parts = None
+    if part in ("both", "proposal"):
+        parts = proposal_parts(form, industry)
+        out["document"] = compose_document(form, parts, slots, sender=user)
+        out["uses"] = [u["title"] for u in parts["uses"]]
+    if part in ("both", "email"):
+        uses = out.get("uses") or _uses_in(getattr(form, "document", "")) or None
+        notes = f"{form.notes or ''}\n{getattr(form, 'history', '') or ''}"
+        unlikely = parts["meeting_unlikely"] if parts else bool(UNLIKELY_MEETING.search(notes))
+        sender = (user or {}).get("name", "").split(" ")[0]
+        subject = subject_for(sc, company, original)
+        known = known_numbers(slots, [subject])
+        body = compose_email(form, email_middle(form, industry, sc, uses, sender, bool(sc.get("attach")), original),
+                             slots, unlikely)
+        problems = email_problems(subject, body, sc, bool(sc.get("attach")), known)
+        if problems:   # checked, as a person would: one more try, and the better of the two is kept
+            again = compose_email(form, email_middle(form, industry, sc, uses, sender, bool(sc.get("attach")),
+                                                     original, problems), slots, unlikely)
+            if len(email_problems(subject, again, sc, bool(sc.get("attach")), known)) < len(problems):
+                body = again
+        out["subject"], out["body"] = subject, body
+    return out
 
 
 # ---------------------------------------------------------------- the email
@@ -270,17 +648,26 @@ def signature(user):
     return "\n".join(lines)
 
 
-def build(user, to, subject, text, pdf=None):
-    """The proposal as it goes out (plain text and HTML, the PDF if any) and its plain text."""
+def build(user, to, subject, text, files=(), refs=(), quote=None):
+    """The proposal as it goes out (plain text and HTML, then the attachments) and its plain text.
+    A follow-up gives refs (the Message-ID it answers) and quote ((text, who, when) of that email),
+    so it shows in the same thread with the earlier email quoted under it."""
+    if isinstance(files, dict):   # one file, as older callers pass it
+        files = [files]
     mailbox, from_header, reply_to = sender_of(user)
     from_address = mailbox.email if mailbox else crm.CRM_FROM_EMAIL
     sig = signature(user)
-    plain = text + "\n\n" + sig
+    signed_off = re.search(r"\b(regards|thanks|thank you|sincerely|best),?$", text.strip(), re.I)
+    plain = text + ("\n" if signed_off else "\n\n") + sig
     name, *rest = sig.splitlines()
     page = (f'<div style="{crm.FONT}">{crm._html_text(text)}'
             f'<div style="margin-top:22px;padding-top:10px;border-top:1px solid #e6e6e6;font-size:13px;'
             f'line-height:1.5;color:#555555"><strong style="color:#222222">{html.escape(name)}</strong><br>'
-            + "<br>".join(html.escape(line) for line in rest) + "</div></div>")
+            + "<br>".join(html.escape(line) for line in rest) + "</div>")
+    if quote:
+        plain += crm._quote(*quote)
+        page += crm._html_quote(*quote)
+    page += "</div>"
     msg = EmailMessage()
     msg["From"] = from_header
     msg["To"] = to
@@ -292,11 +679,16 @@ def build(user, to, subject, text, pdf=None):
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=(from_address or "talksasa.co.ke").split("@")[-1])
+    refs = [r for r in refs if r]
+    if refs:
+        msg["In-Reply-To"] = refs[0]
+        msg["References"] = " ".join(reversed(refs))
     msg.set_content(plain)
     msg.add_alternative(f"<!doctype html><html><body style=\"margin:0;padding:16px 0\">{page}</body></html>",
                         subtype="html")
-    if pdf:
-        msg.add_attachment(pdf["data"], maintype="application", subtype="pdf", filename=pdf["filename"])
+    for f in files or ():
+        maintype, subtype = f["content_type"].split("/")
+        msg.add_attachment(f["data"], maintype=maintype, subtype=subtype, filename=f["filename"])
     return msg, plain, mailbox
 
 
@@ -348,6 +740,18 @@ def profile_pdf():
     return {"filename": path.name, "content_type": "application/pdf", "size": len(data), "data": data}
 
 
+
+def pdf_filename(company):
+    name = re.sub(r"[^A-Za-z0-9 &.,()-]+", "", _clean_line(company, 80)).strip(" .") or "your organisation"
+    return f"TalkSasa proposal for {name}.pdf"
+
+
+def proposal_file(company, document):
+    """The proposal document as a PDF on letterhead, ready to attach."""
+    import proposal_pdf
+    data = proposal_pdf.render(document, facts())
+    return {"filename": pdf_filename(company), "content_type": "application/pdf", "size": len(data), "data": data}
+
 # ---------------------------------------------------------------- records
 
 def _domain(address):
@@ -391,24 +795,45 @@ def _new_lead(c, form, to):
                      (form.company.strip(), website, "", to, "proposal", STATUS)).fetchone()[0]
 
 
-def record(c, lead, form, user, to, subject, plain, msg, status, error, pdf):
+def previous_proposal(c, to, lead=None):
+    """The latest proposal that went out (or was saved in test mode) to this address, else to
+    this lead: what a follow-up answers. A dict, or None."""
+    sql = """SELECT p.id, p.subject, p.body, p.document, p.sent_at, p.scenario, p.from_email, m.message_id
+             FROM crm_proposals p LEFT JOIN crm_messages m ON m.id = p.crm_message_id
+             WHERE {} ORDER BY p.id DESC LIMIT 1"""
+    row = c.execute(sql.format("lower(p.to_email) = ?"), (to,)).fetchone()
+    if row is None and lead is not None:
+        row = c.execute(sql.format("p.lead_id = ?"), (lead["id"],)).fetchone()
+    if row is None:
+        return None
+    out = {k: row[k] for k in ("id", "subject", "body", "document", "sent_at", "scenario", "from_email", "message_id")}
+    out["sent_on"] = crm._when_text(row["sent_at"]) if row["sent_at"] else ""
+    return out
+
+
+def record(c, lead, form, user, to, subject, plain, msg, status, error, files, in_reply_to=None):
     """Save a proposal that went out (or was saved in test mode) on its lead, making the lead
     if there is none. Returns the lead's id."""
+    if isinstance(files, dict) or files is None:   # one file, as older callers pass it
+        files = [files] if files else []
+    sc = getattr(form, "scenario", "") or DEFAULT_SCENARIO
     created = lead is None
     lead_id = _new_lead(c, form, to) if created else lead["id"]
     if created:
         db.log_event(c, lead_id, "discovered", source="proposal", by=user["name"])
     message_id = c.execute("""INSERT INTO crm_messages (lead_id, user_id, to_email, subject, body, message_id,
                  in_reply_to, status, error) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id""",
-                           (lead_id, user["id"], to, subject, plain, msg["Message-ID"], None, status, error)).fetchone()[0]
-    if pdf:
+                           (lead_id, user["id"], to, subject, plain, msg["Message-ID"], in_reply_to, status, error)).fetchone()[0]
+    for f in files:
         c.execute("""INSERT INTO crm_attachments (message_id, lead_id, filename, content_type, size, data)
-                     VALUES (?,?,?,?,?,?)""", (message_id, lead_id, pdf["filename"], pdf["content_type"], pdf["size"], pdf["data"]))
+                     VALUES (?,?,?,?,?,?)""", (message_id, lead_id, f["filename"], f["content_type"], f["size"], f["data"]))
     c.execute("""INSERT INTO crm_proposals (lead_id, user_id, crm_message_id, to_email, contact_name, company, website,
-                 proposal_type, notes, subject, body, from_email, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 proposal_type, notes, subject, body, from_email, status, scenario, industry, history, document)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
               (lead_id, user["id"], message_id, to, _clean_line(form.contact_name, 100), form.company.strip(),
                (form.website or "").strip(), form.proposal_type, (form.notes or "").strip(), subject, plain,
-               msg["From"], STATUS))
+               msg["From"], STATUS, sc, _clean_line(getattr(form, "industry", ""), 100),
+               (getattr(form, "history", "") or "").strip(), (getattr(form, "document", "") or "").strip()))
     now = crm.now_utc()
     old = None if created else lead["status"]
     if not created and old in MOVES_ON:
@@ -420,9 +845,11 @@ def record(c, lead, form, user, to, subject, plain, msg, status, error, pdf):
     c.execute("UPDATE leads SET crm_emailed_at = ? WHERE id = ? AND crm_emailed_at IS NULL", (now, lead_id))
     if (form.website or "").strip():
         c.execute("UPDATE leads SET website = ? WHERE id = ? AND COALESCE(website, '') = ''", (form.website.strip(), lead_id))
+    followup = sc == "followup"
     db.log_event(c, lead_id, "proposal_sent", type=TYPES[form.proposal_type], to=to, by=user["name"],
-                 crm_message_id=message_id, test=True if status == "dry_run" else None)
-    crm.log_event(c, lead_id, user["id"], "proposal_sent", f"{TYPES[form.proposal_type]} to {to}")
+                 crm_message_id=message_id, scenario=sc, test=True if status == "dry_run" else None)
+    crm.log_event(c, lead_id, user["id"], "proposal_sent",
+                  f"Follow-up on the proposal to {to}" if followup else f"{TYPES[form.proposal_type]} to {to}")
     domain = _domain(to)
     if domain:  # the bot's own templates and follow-ups stop for the whole company
         c.execute("INSERT INTO do_not_contact (domain, reason) VALUES (?, ?) ON CONFLICT DO NOTHING",
@@ -437,14 +864,28 @@ class ProposalForm(BaseModel):
     contact_name: str = ""
     company: str
     website: str = ""
-    proposal_type: str
+    proposal_type: str = "sms"
     notes: str = ""
+    industry: str = ""          # what the Industry box says: a proposal_industries.yaml entry or the person's own words
+    scenario: str = DEFAULT_SCENARIO   # a proposal_scenarios.yaml entry
+    history: str = ""           # what's happened so far with them
+    document: str = ""          # the proposal document as it stands (drafting the email alone reads its uses)
+
+
+class DraftIn(ProposalForm):
+    part: str = "both"          # both, proposal or email: redraft one without losing the other
 
 
 class ProposalIn(ProposalForm):
     subject: str
     body: str
-    attach_profile: Optional[bool] = None   # None: attach the company profile PDF when there is one
+    attach_profile: Optional[bool] = None    # None: attach the company profile PDF when there is one
+    attach_proposal: Optional[bool] = None   # None: as the scenario says (the follow-up doesn't attach it again)
+
+
+class PdfIn(BaseModel):
+    company: str
+    document: str
 
 
 def _check_form(form):
@@ -453,68 +894,193 @@ def _check_form(form):
         raise HTTPException(400, "Enter the recipient's email address.")
     if not (form.company or "").strip():
         raise HTTPException(400, "Enter the company's name.")
-    if len(form.company) > 200 or len(form.contact_name or "") > 100 or len(form.website or "") > 300:
-        raise HTTPException(400, "The name, company or website is too long.")
+    if len(form.company) > 200 or len(form.contact_name or "") > 100 or len(form.website or "") > 300 \
+            or len(form.industry or "") > 100:
+        raise HTTPException(400, "The name, company, website or industry is too long.")
     if form.proposal_type not in TYPES:
         raise HTTPException(400, "Pick what the proposal is about.")
-    if len(form.notes or "") > 5000:
+    if len(form.notes or "") > 5000 or len(form.history or "") > 5000:
         raise HTTPException(400, "Keep the notes under 5,000 characters.")
+    if len(form.document or "") > 30000:
+        raise HTTPException(400, "That proposal document is too long.")
+    try:
+        scenario(form.scenario)
+    except ValueError:
+        raise HTTPException(400, "Pick where you are with them (the scenario).")
     site = (form.website or "").strip()
     if site and not re.match(r"^(https?://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(/[^\s<>\"']*)?$", site):
         raise HTTPException(400, "The website doesn't look right. Leave it empty or enter e.g. acme.co.ke.")
     return to
 
 
+def _sender_numbers(user):
+    return [user.get("phone") or "", config.SENDER_PHONE or "", user.get("email") or ""]
+
+
+def _original_for(to, user):
+    """The proposal a follow-up to this address answers, or a 400 saying there is none."""
+    with crm.conn() as c:
+        lead = match_lead(c, to, user)
+        original = previous_proposal(c, to, lead)
+    if original is None:
+        raise HTTPException(400, f"No proposal to {to} has been sent from the CRM, so there's nothing to follow up. "
+                                 "Pick another scenario.")
+    return original
+
+
 @router.get("/api/crm/proposals/setup")
 def setup(user=Depends(crm.current_user)):
-    """What the form needs: the types, who the proposal goes out as (never a password), the Cc,
-    the PDF that can be attached and the numbers in the facts file (for highlighting)."""
+    """What the form needs: the types, industries and scenarios, who the proposal goes out as
+    (never a password), the Cc, the PDF that can be attached, the numbers in the facts file (for
+    highlighting) and the words the checks flag."""
     mailbox, from_header, reply_to = sender_of(user)
     import sender
     pdf = sender.attachment()
+    problems = []
     try:
-        numbers, facts_problem = sorted(known_numbers()), None
+        numbers = sorted(known_numbers(extra=[today_text()] + _sender_numbers(user)))
     except Exception as e:
-        numbers, facts_problem = [], f"company_facts.yaml couldn't be read ({type(e).__name__})."
-    return {"types": TYPES, "from": from_header, "reply_to": reply_to, "own_mailbox": bool(mailbox),
+        numbers = []
+        problems.append(f"company_facts.yaml couldn't be read ({type(e).__name__}).")
+    try:
+        inds = {k: v.get("label", k) for k, v in industries().items()}
+        scs = {k: {"label": v.get("label", k), "attach": bool(v.get("attach")), "knows_us": bool(v.get("knows_us"))}
+               for k, v in scenarios().items()}
+    except Exception as e:
+        inds, scs = {}, {}
+        problems.append(f"proposal_industries.yaml or proposal_scenarios.yaml couldn't be read ({type(e).__name__}).")
+    return {"types": TYPES, "industries": inds, "scenarios": scs, "default_scenario": DEFAULT_SCENARIO,
+            "from": from_header, "reply_to": reply_to, "own_mailbox": bool(mailbox),
             "cc": crm.cc_for("", mailbox.email if mailbox else crm.CRM_FROM_EMAIL),
             "attachment": pdf.name if pdf else None, "dry_run": crm.CRM_DRY_RUN,
-            "fact_numbers": numbers, "facts_problem": facts_problem}
+            "fact_numbers": numbers, "cliches": list(CLICHES),
+            "facts_problem": " ".join(problems) or None}
+
+
+@router.get("/api/crm/proposals/lookup")
+def lookup(to: str, user=Depends(crm.current_user)):
+    """What the CRM already knows about this address, to fill in the form: the lead's company,
+    website, industry and contact, and the last proposal sent to it. Nothing for a colleague's lead."""
+    to = (to or "").strip().lower()
+    if not crm.EMAIL_RE.match(to):
+        return {"lead": None, "previous": None}
+    with crm.conn() as c:
+        lead = match_lead(c, to, user)
+        if lead is not None and not crm._sees(user, lead):
+            return {"lead": None, "previous": None, "note": "Someone else is handling this company."}
+        previous = previous_proposal(c, to, lead)
+    out = {"lead": None, "previous": None}
+    if lead is not None:
+        keys = lead.keys()
+        industry = lead["industry"] or ""
+        out["lead"] = {"id": lead["id"], "company": lead["company"] or "", "website": lead["website"] or "",
+                       "industry": industry_for(industry, lead["company"]) if industry else "",
+                       "contact_name": (lead["contact_name"] or "") if "contact_name" in keys else "",
+                       "same_address": (lead["email"] or "").lower() == to}
+    if previous is not None:
+        out["previous"] = {"subject": previous["subject"], "sent_on": previous["sent_on"],
+                           "scenario": previous["scenario"]}
+    return out
 
 
 @router.post("/api/crm/proposals/draft")
-def make_draft(form: ProposalForm, user=Depends(crm.current_user)):
-    _check_form(form)
+def make_draft(form: DraftIn, user=Depends(crm.current_user)):
+    """Draft the proposal document, its email or both. Never sends or records anything."""
+    to = _check_form(form)
+    if form.part not in ("both", "proposal", "email"):
+        raise HTTPException(400, "Draft the proposal, the email or both.")
+    sc = scenario(form.scenario)
+    original = _original_for(to, user) if sc["key"] == "followup" and form.part != "proposal" else None
+    lead_industry = ""
+    with crm.conn() as c:
+        lead = match_lead(c, to, user)
+        if lead is not None and crm._sees(user, lead):
+            lead_industry = lead["industry"] or ""
     try:
-        out = draft(form)
+        out = draft(form, user, form.part, lead_industry, original)
     except Exception as e:
         raise HTTPException(502, f"The draft couldn't be written ({type(e).__name__}: {str(e)[:200]}). "
                                  "Try again, or write it yourself.")
-    known = known_numbers(out["slots"])
-    return {**out, "unknown_numbers": unknown_numbers(out["subject"] + "\n" + out["body"], known),
-            "warnings": warnings_for(out["subject"], out["body"], known), "known_numbers": sorted(known)}
+    known = known_numbers(out["slots"], [today_text()] + _sender_numbers(user))
+    if original:
+        known |= set(numbers_in(original["subject"]))
+        out["original"] = {"subject": original["subject"], "sent_on": original["sent_on"]}
+    if "body" in out:
+        out["unknown_numbers"] = unknown_numbers(out["subject"] + "\n" + out["body"], known)
+        out["warnings"] = warnings_for(out["subject"], out["body"], known) + check_email(
+            out["subject"], out["body"], sc, out["attach"])
+    if "document" in out:
+        out["document_warnings"] = warnings_for("", out["document"], known) + check_document(out["document"])
+    out["known_numbers"] = sorted(known)
+    return out
+
+
+class CheckIn(ProposalForm):
+    subject: str = ""
+    body: str = ""
+    attach_proposal: Optional[bool] = None
+
+
+@router.post("/api/crm/proposals/check")
+def check_texts(body: CheckIn, user=Depends(crm.current_user)):
+    """The wording checks, as the sender edits: {"email": [...], "document": [...]}. (The page
+    highlights numbers that aren't in the facts file itself.)"""
+    try:
+        sc = scenario(body.scenario)
+    except ValueError:
+        raise HTTPException(400, "Pick where you are with them (the scenario).")
+    attach = bool(sc.get("attach")) if body.attach_proposal is None else body.attach_proposal
+    email = check_email(body.subject or "", body.body or "", sc, attach) if (body.body or "").strip() else []
+    return {"email": email, "document": check_document((body.document or "")[:30000])}
+
+
+@router.post("/api/crm/proposals/pdf")
+def proposal_pdf_download(body: PdfIn, user=Depends(crm.current_user)):
+    """The proposal document as the PDF that would be attached, to look at or save."""
+    from fastapi.responses import Response
+    if not (body.document or "").strip():
+        raise HTTPException(400, "There's no proposal to make a PDF of yet. Draft it or write it first.")
+    if len(body.document) > 30000 or len(body.company or "") > 200:
+        raise HTTPException(400, "That proposal is too long.")
+    f = proposal_file(body.company, body.document)
+    return Response(f["data"], media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{f["filename"]}"'})
 
 
 @router.post("/api/crm/proposals")
 def send_proposal(body: ProposalIn, user=Depends(crm.current_user)):
     """Send a proposal: only ever from this route, when a person presses Send."""
     to = _check_form(body)
+    sc = scenario(body.scenario)
     subject = _clean_line(body.subject, 200)
     text = (body.body or "").replace("\r\n", "\n").strip()
+    document = (body.document or "").replace("\r\n", "\n").strip()
     if not subject:
         raise HTTPException(400, "Add a subject.")
     if not text:
-        raise HTTPException(400, "Write the proposal first, or press Draft.")
+        raise HTTPException(400, "Write the email first, or press Draft.")
     if len(text) > 20000:
-        raise HTTPException(400, "That proposal is too long.")
-    pdf = None
+        raise HTTPException(400, "That email is too long.")
+    attach_proposal = bool(sc.get("attach")) if body.attach_proposal is None else body.attach_proposal
+    if attach_proposal and not document and body.attach_proposal:
+        raise HTTPException(400, "There's no proposal to attach. Draft it, or untick Attach the proposal.")
+    files = []
+    if attach_proposal and document:
+        files.append(proposal_file(body.company, document))
     if body.attach_profile is not False:   # attached by default
         pdf = profile_pdf()
-        if not pdf and body.attach_profile:
+        if pdf:
+            files.append(pdf)
+        elif body.attach_profile:
             raise HTTPException(400, "No company profile PDF is set up. An admin can add one in Email templates.")
+    original, refs, quote = None, (), None
+    if sc["key"] == "followup":
+        original = _original_for(to, user)
+        refs = (original["message_id"],)
+        quote = (original["body"], original["from_email"] or "TalkSasa", original["sent_on"])
     with crm.conn() as c:
         check_lead(c, match_lead(c, to, user), to, user)
-    msg, plain, mailbox = build(user, to, subject, text, pdf)
+    msg, plain, mailbox = build(user, to, subject, text, files, refs, quote)
     if not mailbox and not (crm.CRM_FROM_EMAIL and crm.EMAIL_RE.match(crm.CRM_FROM_EMAIL)):
         raise HTTPException(503, "Proposals aren't set up yet: add CRM_FROM_EMAIL to .env, or this person's "
                                  "mailbox to CRM_MAILBOXES, and restart.")
@@ -533,10 +1099,12 @@ def send_proposal(body: ProposalIn, user=Depends(crm.current_user)):
                 crm.log_event(c, lead["id"], user["id"], "proposal_failed", error)
             c.commit()
             raise HTTPException(502, f"The proposal didn't send: {error}")
-        lead_id = record(c, lead, body, user, to, subject, plain, msg, status, error, pdf)
+        lead_id = record(c, lead, body, user, to, subject, plain, msg, status, error, files,
+                         in_reply_to=refs[0] if refs else None)
     file_in_sent(msg, mailbox)
     return {"ok": True, "status": status, "lead_id": lead_id, "to": to, "from": str(msg["From"]),
-            "cc": msg["Cc"]}
+            "cc": msg["Cc"], "attachments": [f["filename"] for f in files],
+            "in_reply_to": msg["In-Reply-To"]}
 
 
 SCHEMA = """
@@ -552,10 +1120,23 @@ CREATE TABLE IF NOT EXISTS crm_proposals (
     proposal_type TEXT,     -- sms / api / reseller / pricing (TYPES)
     notes TEXT,
     subject TEXT,
-    body TEXT,              -- the plain text that went out, signature included
+    body TEXT,              -- the plain text of the email that went out, signature included
     from_email TEXT,
     status TEXT,            -- proposal_sent
-    sent_at TEXT DEFAULT CURRENT_TIMESTAMP
+    sent_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    scenario TEXT,          -- a proposal_scenarios.yaml entry (new_prospect, ..., followup)
+    industry TEXT,          -- what the Industry box said
+    history TEXT,           -- what had happened so far, as the sender wrote it
+    document TEXT           -- the proposal document's text (the PDF is in crm_attachments)
 );
 CREATE INDEX IF NOT EXISTS idx_crm_proposals_lead ON crm_proposals(lead_id);
 """
+NEW_COLUMNS = ("scenario", "industry", "history", "document")
+
+
+def migrate(c):
+    """Add the columns a crm_proposals table made by an older version doesn't have."""
+    have = set(db.columns(c, "crm_proposals"))
+    for col in NEW_COLUMNS:
+        if col not in have:
+            c.execute(f"ALTER TABLE crm_proposals ADD COLUMN {col} TEXT")

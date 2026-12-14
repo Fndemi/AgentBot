@@ -81,32 +81,45 @@ def test_numbers_not_in_the_facts_are_found():
     assert proposals.warnings_for(DRAFT["subject"], DRAFT["body"], known) == []
 
 
-AI_PARTS = {"why": "You told us you want to remind your members about loan repayments by SMS.",
-            "uses": ["Loan repayment reminders before each due date", "AGM notices to every member",
-                     "Monthly statements on members' phones", "Bulk plans from KES 0.18"],
-            "own_sender_name": False, "meeting_unlikely": False}
+AI_PARTS = {"understanding": ["You run savings and loans for 3,000 members.", "SMS reaches every member's phone."],
+            "uses": [{"title": "Loan repayment reminders", "text": "Remind members before each due date."},
+                     {"title": "AGM notices", "text": "Tell every member the date and venue."},
+                     {"title": "Bulk plans", "text": "Bulk plans from KES 0.18 per SMS."}],
+            "example_sms": "Dear [Name], your loan instalment of KES [amount] is due on [date].",
+            "services": ["portal", "api"], "own_sender_name": False, "meeting_unlikely": False}
+AI_EMAIL = {"body": "Thank you for your time on the phone. As discussed, I've attached our proposal for Acme SACCO. "
+                    "It covers loan reminders and AGM notices, how we would set you up, and our pricing."}
+
+
+def fake_writer(asked=None, parts=AI_PARTS, email=AI_EMAIL):
+    """classifier.ask for both prompts: the proposal's parts and the email's middle."""
+    def ask(prompt, groq_model=None):
+        if asked is not None:
+            asked.append((prompt, groq_model))
+        return json.dumps(parts if "You write only the parts about THEM" in prompt else email)
+    return ask
 
 
 def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, monkeypatch):
     asked = []
-
-    def fake_ask(prompt, groq_model=None):
-        asked.append((prompt, groq_model))
-        return json.dumps(AI_PARTS)
-
-    monkeypatch.setattr(proposals.classifier, "ask", fake_ask)
+    monkeypatch.setattr(proposals.classifier, "ask", fake_writer(asked))
     monkeypatch.setattr(config, "WRITER_MODEL", "writer-model-x")
     for who in ("asha", "admin"):   # sales and admins alike
         r = team[who].post("/api/crm/proposals/draft", json=FORM)
         assert r.status_code == 200, r.text
     d = r.json()
     assert d["subject"] == "Bulk SMS proposal for Acme SACCO" and d["body"].startswith("Hello Jane,")
-    assert d["unknown_numbers"] == ["0.18"] and "0.18" in d["warnings"][0]   # an AI-made price is flagged
-    assert set(proposals.numbers_in(" ".join(d["slots"]))) <= set(d["known_numbers"])   # the meeting times aren't
-    prompt, model = asked[0]
-    assert model == "writer-model-x"
-    assert "Acme SACCO" in prompt and "loan reminders" in prompt and "SMS service" in prompt
-    assert "KES" not in prompt and "say NOTHING about TalkSasa" in prompt   # it writes only the parts about them
+    assert d["document"].startswith("# Bulk SMS Proposal for Acme SACCO")
+    assert d["industry"] == "sacco" and d["scenario"] == "new_prospect" and d["attach"] is True
+    assert "0.18" in d["document_warnings"][0]                               # an AI-made price is flagged
+    assert set(proposals.numbers_in(" ".join(d["slots"]))) <= set(d["known_numbers"])   # the call times aren't
+    prompts = [p for p, _ in asked]
+    assert {m for _, m in asked} == {"writer-model-x"}
+    parts_prompt = next(p for p in prompts if "You write only the parts about THEM" in p)
+    email_prompt = next(p for p in prompts if "the email that goes with" in p)
+    assert "Acme SACCO" in parts_prompt and "loan reminders" in parts_prompt and "members" in parts_prompt
+    assert "KES" not in parts_prompt and "say nothing about TalkSasa" in parts_prompt   # it writes only the parts about them
+    assert "New prospect" in email_prompt and "Introduce TalkSasa in one sentence" in email_prompt
     assert outbox == []                                      # drafting never sends
     assert db.find_lead_by_email("jane@acme.co.ke") is None  # nor records anything
 
@@ -557,93 +570,8 @@ def test_the_new_settings_are_documented_with_placeholders_only():
     assert "your-password" in line or "PASSWORD" in line.upper()
 
 
-# ---------------------------------------------------------------- the default proposal
-
-class Form:
-    to = "jane@umojasacco.co.ke"
-    contact_name = "Jane Wanjiru"
-    company = "Umoja SACCO"
-    website = ""
-    proposal_type = "sms"
-    notes = "A SACCO with about 2,000 members."
-
-
-SLOTS = ("Tuesday 9 Dec at 10am", "Thursday 11 Dec at 2pm")
-USES = ["Loan repayment reminders", "AGM notices", "Monthly statements"]
-
-
-def compose(form=Form, own_name=False, unlikely=False, uses=USES):
-    return proposals.compose(form, "You want to keep your 2,000 members informed.", uses, own_name, unlikely, SLOTS)
-
-
-def test_every_draft_has_the_default_shape():
-    d = compose()
-    body = d["body"]
-    assert d["subject"] == "Bulk SMS proposal for Umoja SACCO"
-    order = ["Hello Jane,", "You want to keep your 2,000 members informed.",
-             "TalkSasa is a Nairobi-based bulk SMS provider. Our clients include Isuzu, Sun King and Centipid.",
-             "SMS could help you:\n- Loan repayment reminders\n- AGM notices\n- Monthly statements",
-             "What you get:\n- A web portal",
-             "- An SMS API with delivery reports, and free API integration support from our team",
-             "- Your own sender name, usually ready in under 24 hours", "- 24/7 support from our Nairobi team",
-             "- Top-ups up to KES 10,000: KES 0.35 per SMS", "- Top-ups of KES 10,001 - 30,000: KES 0.30 per SMS",
-             "- Top-ups of KES 30,001 and above: KES 0.25 per SMS",
-             "Prices are negotiable, especially for larger volumes. SMS credits never expire.",
-             "Getting started:\n1. Your account is set up in 1 day.\n2. You get 50 test SMS to try the service "
-             "before you pay.\n3. You go live.",
-             "Could we meet for 20 minutes on Tuesday 9 Dec at 10am or Thursday 11 Dec at 2pm? "
-             "If neither works, just tell me which day suits you better."]
-    at = [body.index(part) for part in order]
-    assert at == sorted(at)
-    assert body.rstrip().endswith("which day suits you better.")
-    assert "one-time" not in body and "6,950" not in body      # no sender ID fees unless they need their own name
-    assert "eseller" not in body                                # nor anything about resellers
-    assert proposals.unknown_numbers(d["subject"] + body, proposals.known_numbers(SLOTS)) == ["2000"]   # from the notes
-
-
-def test_sender_id_fees_only_when_they_need_their_own_name():
-    body = compose(own_name=True)["body"]
-    assert "Registering your own sender name is a one-time fee: KES 6,950 with Safaricom and KES 7,500 with Airtel." in body
-
-
-def test_a_call_instead_of_a_meeting_when_one_is_unlikely():
-    body = compose(unlikely=True)["body"]
-    assert body.rstrip().endswith("What's the best phone number and time to call you? I'll keep it short.")
-    assert "20 minutes" not in body and SLOTS[0] not in body
-
-
-def test_reseller_proposals_never_quote_a_reseller_price():
-    class Reseller(Form):
-        proposal_type = "reseller"
-    body = compose(Reseller)["body"]
-    assert "Reseller accounts with a white-label portal" in body
-    assert "Reseller (wholesale) rates are shared on request." in body and "never quote" not in body
-    prices = re.findall(r"KES [\d.,]+", body)
-    assert prices == ["KES 10,000", "KES 0.35", "KES 10,001", "KES 0.30", "KES 30,001", "KES 0.25"]
-
-
-def test_no_greeting_name_without_a_contact():
-    class NoName(Form):
-        contact_name = ""
-    assert compose(NoName)["body"].startswith("Hello,\n")
-
-
-def test_the_notes_decide_the_sender_name_fees_and_the_call_even_if_the_ai_misses_them(monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", lambda prompt, groq_model=None: json.dumps(
-        {"why": "You run a busy SACCO.", "uses": USES, "own_sender_name": False, "meeting_unlikely": False}))
-
-    class Busy(Form):
-        notes = "Wants messages to show their own sender name. The CEO is too busy to meet, prefers a call."
-    body = proposals.draft(Busy)["body"]
-    assert "one-time fee" in body and "best phone number and time to call you" in body
-
-
-def test_a_draft_needs_three_uses(monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", lambda prompt, groq_model=None: json.dumps(
-        {"why": "Hi.", "uses": ["one", "two"]}))
-    with pytest.raises(ValueError):
-        proposals.draft(Form)
-
+# ---------------------------------------------------------------- attachments and facts
+# (the proposal document, the email and the scenarios: tests/test_proposal_writing.py)
 
 def test_no_pdf_when_the_sender_unticks_it(team, outbox):
     assert propose(team["asha"], attach_profile=False).status_code == 200

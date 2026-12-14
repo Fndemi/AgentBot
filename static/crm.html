@@ -383,6 +383,8 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
   background: var(--muted); font-size: 13px; line-height: 1.55; max-height: 320px; overflow: auto; }
 .p-preview mark { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 2px; font-weight: 600; }
 .formgrid label.p-attach { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+.p-doc { font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
+.p-check ul { margin: 0; padding-left: 18px; }
 
 .toast { position: fixed; right: 24px; bottom: 24px; z-index: 60; background: var(--fg); color: var(--bg);
   padding: 9px 14px; border-radius: 8px; font-size: 13px; box-shadow: var(--shadow-pop); max-width: calc(100vw - 32px); }
@@ -629,34 +631,54 @@ td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; 
 
     <div class="view" id="v-proposal" hidden>
       <div class="page" style="max-width:860px">
-        <div><h1>New proposal</h1><p class="lead">A short proposal email to one organisation. Draft writes it from this form and
-          company_facts.yaml only. Check it, change anything you like, and press Send: nothing goes out before that.</p></div>
+        <div><h1>New proposal</h1><p class="lead">A proposal (a PDF on our letterhead) and the short email that goes with it.
+          Draft writes both from this form, proposal_industries.yaml, proposal_scenarios.yaml and company_facts.yaml only.
+          Check them, change anything you like, and press Send: nothing goes out before that.</p></div>
         <div class="panel">
           <h3>The organisation</h3>
           <form id="f-prop" novalidate>
             <div class="formgrid">
               <label>Recipient email <input class="input" name="to" type="email" required autocomplete="off" placeholder="jane@acme.co.ke"></label>
               <label>Contact name <input class="input" name="contact_name" autocomplete="off" placeholder="Jane Wanjiru"></label>
+              <p class="full hint" id="p-known" aria-live="polite"></p>
               <label>Company <input class="input" name="company" required autocomplete="off"></label>
               <label><span>Website <span class="hint">(optional)</span></span><input class="input" name="website" autocomplete="off" placeholder="acme.co.ke"></label>
-              <label class="full">Proposal type <select class="select" name="proposal_type" id="p-type"></select></label>
-              <label class="full"><span>About the company and what it needs <span class="hint">· the draft uses only what you write here and the facts file</span></span>
-                <textarea class="textarea" name="notes" rows="4" placeholder="e.g. A SACCO with about 3,000 members. Wants to send loan reminders and statements by SMS."></textarea></label>
+              <label><span>Industry <span class="hint">· pick one or type your own</span></span>
+                <input class="input" name="industry" list="p-industries" autocomplete="off" placeholder="e.g. School or college"><datalist id="p-industries"></datalist></label>
+              <label>Mainly about <select class="select" name="proposal_type" id="p-type"></select></label>
+              <label class="full">Where you are with them <select class="select" name="scenario" id="p-scenario"></select></label>
+              <label class="full"><span>About the company <span class="hint">· what it does, who its customers are, what it needs. The drafts use only what you write here.</span></span>
+                <textarea class="textarea" name="notes" rows="4" placeholder="e.g. A SACCO in Nakuru with about 3,000 members. Has a mobile app. Wants loan reminders and deposit alerts by SMS."></textarea></label>
+              <label class="full"><span>What's happened so far <span class="hint">(optional) · calls, their current provider, what they asked for. This wins over the scenario.</span></span>
+                <textarea class="textarea" name="history" rows="3" placeholder="e.g. Spoke to the bursar on Tuesday. They use another provider but agreed to look at our prices."></textarea></label>
             </div>
-            <div class="formfoot"><button class="btn" type="button" id="p-draft">Draft</button><span id="p-draft-msg"></span></div>
+            <div class="formfoot"><button class="btn" type="button" id="p-draft">Draft proposal and email</button><span id="p-draft-msg"></span></div>
           </form>
+        </div>
+        <div class="panel">
+          <h3>The proposal <span class="hint">· attached as a PDF on our letterhead</span></h3>
+          <div class="formgrid">
+            <label class="full"><span>Proposal <span class="hint">· # title, ## headings, - bullets, **bold**</span></span>
+              <textarea class="textarea p-doc" id="p-doc" rows="18" spellcheck="true"></textarea></label>
+            <div class="full p-check" id="p-doc-check" aria-live="polite"></div>
+          </div>
+          <div class="formfoot"><button class="btn" type="button" id="p-redraft-doc">Redraft the proposal</button>
+            <button class="btn" type="button" id="p-pdf">Download PDF</button><span id="p-doc-msg"></span></div>
         </div>
         <div class="panel">
           <h3>The email</h3>
           <div class="formgrid">
             <p class="full p-from" id="p-from"></p>
+            <p class="full p-from" id="p-thread" hidden></p>
             <label class="full">Subject <input class="input" id="p-subject" autocomplete="off"></label>
             <label class="full"><span>Text <span class="hint">· your name and signature are added below it</span></span>
-              <textarea class="textarea" id="p-body" rows="14"></textarea></label>
+              <textarea class="textarea" id="p-body" rows="12"></textarea></label>
             <div class="full p-check" id="p-check" aria-live="polite"></div>
+            <label class="full p-attach"><input type="checkbox" id="p-attach-proposal"><span id="p-attach-proposal-label">Attach the proposal as a PDF</span></label>
             <label class="full p-attach"><input type="checkbox" id="p-attach"><span id="p-attach-label"></span></label>
           </div>
-          <div class="formfoot"><button class="btn primary" type="button" id="p-send"><svg class="i"><use href="#i-send"/></svg>Send proposal</button><span id="p-send-msg"></span></div>
+          <div class="formfoot"><button class="btn" type="button" id="p-redraft-email">Redraft the email</button>
+            <button class="btn primary" type="button" id="p-send"><svg class="i"><use href="#i-send"/></svg>Send proposal</button><span id="p-send-msg"></span></div>
         </div>
       </div>
     </div>
@@ -1598,28 +1620,86 @@ $("f-pw").addEventListener("submit", async (e) => {
 });
 
 /* ---------------- new proposal ---------------- */
-const prop = { setup: null };
+const prop = { setup: null, touched: {}, checkTimer: null, serverChecks: { email: [], document: [] } };
 const NUM_RE = /\d+(?:[.,]\d+)*/g;
 const OFFER_RE = /\b(discount(?:ed|s)?|promo(?:tion)?|special offer|limited[- ]time|% off)\b/gi;
 const normNum = (n) => /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(n) ? n.replace(/,/g, "") : n;
+const PROP_FIELDS = ["to", "contact_name", "company", "website", "industry", "proposal_type", "scenario", "notes", "history"];
+const propKey = () => "leadbot.proposal." + (state.me?.id || "me");
 function propForm() {
   const f = new FormData($("f-prop")), o = {};
-  for (const k of ["to", "contact_name", "company", "website", "proposal_type", "notes"]) o[k] = String(f.get(k) || "").trim();
+  for (const k of PROP_FIELDS) o[k] = String(f.get(k) || "").trim();
+  o.document = $("p-doc").value;
   return o;
+}
+function propSave() {   // the work in progress stays in this browser until it is sent
+  try { localStorage.setItem(propKey(), JSON.stringify({ ...propForm(), subject: $("p-subject").value, body: $("p-body").value })); } catch (e) {}
+}
+function propRestore() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(propKey()) || "null"); } catch (e) {}
+  if (!saved) return;
+  const f = $("f-prop");
+  for (const k of PROP_FIELDS) if (f.elements[k] && !f.elements[k].value && saved[k]) f.elements[k].value = saved[k];
+  if (!$("p-doc").value && saved.document) $("p-doc").value = saved.document;
+  if (!$("p-subject").value && saved.subject) $("p-subject").value = saved.subject;
+  if (!$("p-body").value && saved.body) $("p-body").value = saved.body;
+}
+function propScenario() { return prop.setup?.scenarios?.[$("p-scenario").value] || {}; }
+function propScenarioChanged() {
+  const sc = propScenario();
+  if (!prop.touched.attachProposal) $("p-attach-proposal").checked = !!sc.attach;
+  $("p-attach-proposal-label").textContent = $("p-scenario").value === "followup"
+    ? "Attach the proposal again as a PDF" : "Attach the proposal as a PDF";
+  const t = $("p-thread"), prev = prop.previous;
+  t.hidden = $("p-scenario").value !== "followup";
+  t.innerHTML = prev ? `Goes as a reply in the same thread as <b>${esc(prev.subject)}</b>, sent ${esc(prev.sent_on)}.`
+                     : "A follow-up goes as a reply to the last proposal sent to this address from the CRM.";
 }
 async function loadProposal() {
   try { prop.setup = await api("/api/crm/proposals/setup"); } catch (e) { toast(e.message, true); return; }
-  const s = prop.setup, sel = $("p-type");
+  const s = prop.setup, sel = $("p-type"), scSel = $("p-scenario");
   if (!sel.options.length) sel.innerHTML = Object.entries(s.types).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+  if (!scSel.options.length) {
+    scSel.innerHTML = Object.entries(s.scenarios || {}).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+    scSel.value = s.default_scenario;
+  }
+  $("p-industries").innerHTML = Object.values(s.industries || {}).map(v => `<option value="${esc(v)}">`).join("");
   $("p-from").innerHTML = (s.own_mailbox ? `Goes out from your own mailbox: <b>${esc(s.from)}</b>.`
       : `Goes out from <b>${esc(s.from)}</b>, and replies come to you at <b>${esc(s.reply_to)}</b> (your address isn't in CRM_MAILBOXES).`)
     + (s.cc ? ` Copy (Cc) to <b>${esc(s.cc)}</b>.` : "")
     + (s.dry_run ? ` <b>Test mode:</b> it will be saved here but not sent.` : "")
     + (s.facts_problem ? `<br><span class="note-err">${esc(s.facts_problem)}</span>` : "");
   $("p-attach").disabled = !s.attachment;
-  if (!prop.attachTouched) $("p-attach").checked = !!s.attachment;   // the company profile goes with it by default
-  $("p-attach-label").textContent = s.attachment ? `Attach the company profile (${s.attachment})` : "No company profile PDF is set up (an admin can add one in Email templates)";
+  if (!prop.touched.attach) $("p-attach").checked = false;   // the proposal PDF says it all; tick to add the profile too
+  $("p-attach-label").textContent = s.attachment ? `Also attach the company profile (${s.attachment})` : "No company profile PDF is set up (an admin can add one in Email templates)";
+  propRestore();
+  propScenarioChanged();
+  if ($("f-prop").elements.to.value) propLookup();
   propCheck();
+}
+async function propLookup() {
+  const to = $("f-prop").elements.to.value.trim(), known = $("p-known");
+  prop.previous = null; known.textContent = "";
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) { propScenarioChanged(); return; }
+  let r;
+  try { r = await api("/api/crm/proposals/lookup?to=" + encodeURIComponent(to)); } catch (e) { return; }
+  const f = $("f-prop").elements, bits = [];
+  if (r.note) bits.push(r.note);
+  if (r.lead) {
+    const l = r.lead;
+    if (!f.company.value && l.company) f.company.value = l.company;
+    if (!f.website.value && l.website) f.website.value = l.website;
+    if (!f.contact_name.value && l.contact_name && l.same_address) f.contact_name.value = l.contact_name;
+    if (!f.industry.value && l.industry && prop.setup.industries[l.industry]) f.industry.value = prop.setup.industries[l.industry];
+    bits.push(`Known lead: ${l.company || to}. Empty boxes were filled in from it.`);
+  }
+  if (r.previous) {
+    prop.previous = r.previous;
+    bits.push(`Last proposal: "${r.previous.subject}", sent ${r.previous.sent_on}.`);
+  }
+  known.textContent = bits.join(" ");
+  propScenarioChanged(); propSave();
 }
 // The text with every number not in company_facts.yaml marked; fills `unknown` with them
 function markNums(text, known, unknown) {
@@ -1633,55 +1713,113 @@ function markNums(text, known, unknown) {
   }
   return out + esc(text.slice(last));
 }
-function propCheck() {
-  const subj = $("p-subject").value, body = $("p-body").value, unknown = [];
-  if (!subj.trim() && !body.trim()) { $("p-check").innerHTML = ""; return unknown; }
-  const known = new Set(prop.setup?.fact_numbers || []);
-  const preview = `<b>${markNums(subj, known, unknown)}</b>\n\n${markNums(body, known, unknown)}`;
-  const offers = [...new Set([...(subj + "\n" + body).matchAll(OFFER_RE)].map(m => m[0].toLowerCase()))];
-  $("p-check").innerHTML = (unknown.length
-      ? `<p class="note-err">Check the highlighted numbers: ${unknown.map(esc).join(", ")} ${unknown.length > 1 ? "aren't" : "isn't"} in company_facts.yaml.</p>`
-      : `<p class="note-ok">Every number is in company_facts.yaml.</p>`)
-    + (offers.length ? `<p class="note-err">company_facts.yaml makes no such offer: ${offers.map(w => `"${esc(w)}"`).join(", ")}.</p>` : "")
-    + `<div class="p-preview" aria-label="Preview with numbers to check highlighted">${preview}</div>`;
-  prop.unknown = unknown; prop.offers = offers;
-  return unknown;
+function checkBlock(title, text, known, extra) {
+  const unknown = [];
+  if (!text.trim()) return { html: "", unknown };
+  const preview = markNums(text, known, unknown);
+  const offers = [...new Set([...text.matchAll(OFFER_RE)].map(m => m[0].toLowerCase()))];
+  const notes = [];
+  if (unknown.length) notes.push(`Check the highlighted numbers: ${unknown.map(esc).join(", ")} ${unknown.length > 1 ? "aren't" : "isn't"} in company_facts.yaml.`);
+  if (offers.length) notes.push(`company_facts.yaml makes no such offer: ${offers.map(w => `"${esc(w)}"`).join(", ")}.`);
+  for (const w of extra || []) notes.push(esc(w));
+  const html = (notes.length ? `<ul class="note-err">${notes.map(n => `<li>${n}</li>`).join("")}</ul>`
+                             : `<p class="note-ok">Every number is in company_facts.yaml, and nothing else to check.</p>`)
+    + `<div class="p-preview" aria-label="${title}: preview with numbers to check highlighted">${preview}</div>`;
+  return { html, unknown, offers };
 }
-$("p-subject").addEventListener("input", propCheck);
-$("p-attach").addEventListener("change", () => { prop.attachTouched = true; });
-$("p-body").addEventListener("input", propCheck);
-$("p-draft").onclick = async () => {
-  const form = propForm(), msg = $("p-draft-msg");
+function propCheck() {
+  const known = new Set(prop.setup?.fact_numbers || []);
+  const subj = $("p-subject").value, body = $("p-body").value;
+  const numberWarn = (w) => !/^These numbers aren't|^The facts file makes no such offer/.test(w);
+  const e = checkBlock("The email", subj.trim() || body.trim() ? `${subj}\n\n${body}` : "", known, prop.serverChecks.email.filter(numberWarn));
+  const d = checkBlock("The proposal", $("p-doc").value, known, prop.serverChecks.document.filter(numberWarn));
+  $("p-check").innerHTML = e.html; $("p-doc-check").innerHTML = d.html;
+  prop.unknown = [...new Set([...e.unknown, ...d.unknown])];
+  prop.offers = [...new Set([...(e.offers || []), ...(d.offers || [])])];
+  return prop.unknown;
+}
+function propChecksLater() {   // the wording checks (length, clichés, next step...) are the server's
+  clearTimeout(prop.checkTimer);
+  prop.checkTimer = setTimeout(async () => {
+    const body = { ...propForm(), subject: $("p-subject").value, body: $("p-body").value,
+                   attach_proposal: $("p-attach-proposal").checked };
+    if (!body.to || !body.company) return;
+    try { const r = await api("/api/crm/proposals/check", { method: "POST", body }); prop.serverChecks = r; propCheck(); } catch (e) {}
+  }, 700);
+}
+for (const id of ["p-subject", "p-body", "p-doc"]) $(id).addEventListener("input", () => { propCheck(); propChecksLater(); propSave(); });
+$("f-prop").addEventListener("input", propSave);
+$("f-prop").elements.to.addEventListener("change", propLookup);
+$("p-scenario").addEventListener("change", () => { propScenarioChanged(); propChecksLater(); });
+$("p-attach").addEventListener("change", () => { prop.touched.attach = true; });
+$("p-attach-proposal").addEventListener("change", () => { prop.touched.attachProposal = true; propChecksLater(); });
+async function propDraft(part) {
+  const form = propForm(), msg = part === "proposal" ? $("p-doc-msg") : part === "email" ? $("p-send-msg") : $("p-draft-msg");
   if (!form.to || !form.company) { msg.className = "note-err"; msg.textContent = "Enter the recipient's email and the company first."; return; }
-  if (($("p-subject").value.trim() || $("p-body").value.trim()) && !confirm("Replace the subject and text you have with a new draft?")) return;
-  $("p-draft").disabled = true; msg.className = "hint"; msg.textContent = "Writing a draft…";
+  const hasDoc = $("p-doc").value.trim(), hasEmail = $("p-subject").value.trim() || $("p-body").value.trim();
+  const losing = part === "both" ? (hasDoc || hasEmail) : part === "proposal" ? hasDoc : hasEmail;
+  const what = { both: "the proposal and the email you have", proposal: "the proposal you have", email: "the email you have" }[part];
+  if (losing && !confirm(`Replace ${what} with a new draft?`)) return;
+  const buttons = ["p-draft", "p-redraft-doc", "p-redraft-email"].map($);
+  buttons.forEach(b => b.disabled = true); msg.className = "hint";
+  msg.textContent = part === "both" ? "Writing the proposal and the email…" : "Writing a new draft…";
   try {
-    const d = await act(() => api("/api/crm/proposals/draft", { method: "POST", body: form }));
-    $("p-subject").value = d.subject; $("p-body").value = d.body;
-    prop.setup.fact_numbers = d.known_numbers || prop.setup.fact_numbers;   // the meeting times offered aren't flagged
+    const d = await act(() => api("/api/crm/proposals/draft", { method: "POST", body: { ...form, part } }));
+    if (d.document !== undefined) { $("p-doc").value = d.document; prop.serverChecks.document = d.document_warnings || []; }
+    if (d.body !== undefined) { $("p-subject").value = d.subject; $("p-body").value = d.body; prop.serverChecks.email = d.warnings || []; }
+    if (d.original) prop.previous = d.original;
+    prop.setup.fact_numbers = d.known_numbers || prop.setup.fact_numbers;   // the call times and the date aren't flagged
+    if (!$("f-prop").elements.industry.value && d.industry_label) $("f-prop").elements.industry.value = d.industry_label;
     msg.className = "note-ok"; msg.textContent = "Drafted. Read it through and change anything before you send it.";
-    propCheck();
+    propScenarioChanged(); propCheck(); propSave();
   } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
-  finally { $("p-draft").disabled = false; }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+$("p-draft").onclick = () => propDraft("both");
+$("p-redraft-doc").onclick = () => propDraft("proposal");
+$("p-redraft-email").onclick = () => propDraft("email");
+$("p-pdf").onclick = async () => {
+  const msg = $("p-doc-msg"), form = propForm();
+  if (!form.document.trim()) { msg.className = "note-err"; msg.textContent = "Draft or write the proposal first."; return; }
+  try {
+    const r = await fetch("/api/crm/proposals/pdf", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ company: form.company || "proposal", document: form.document }) });
+    if (!r.ok) { let d = {}; try { d = await r.json(); } catch (e) {} throw new Error(d.detail || "The PDF couldn't be made."); }
+    const name = (r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "TalkSasa proposal.pdf";
+    const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    msg.textContent = "";
+  } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
 };
 $("p-send").onclick = async () => {
   const form = propForm(), msg = $("p-send-msg");
-  const body = { ...form, subject: $("p-subject").value.trim(), body: $("p-body").value.trim(), attach_profile: $("p-attach").checked };
+  const body = { ...form, subject: $("p-subject").value.trim(), body: $("p-body").value.trim(),
+                 attach_profile: $("p-attach").checked, attach_proposal: $("p-attach-proposal").checked };
   if (!form.to || !form.company || !body.subject || !body.body) {
     msg.className = "note-err"; msg.textContent = "The recipient, company, subject and text are all needed."; return;
+  }
+  if (body.attach_proposal && !form.document.trim()) {
+    msg.className = "note-err"; msg.textContent = "There's no proposal to attach: draft it, or untick Attach the proposal."; return;
   }
   const unknown = propCheck(), extra = [];
   if (unknown.length) extra.push(`These numbers aren't in company_facts.yaml: ${unknown.join(", ")}.`);
   if ((prop.offers || []).length) extra.push(`It mentions an offer the facts file doesn't make: ${prop.offers.join(", ")}.`);
+  const files = [body.attach_proposal ? "the proposal PDF" : "", body.attach_profile ? "the company profile" : ""].filter(Boolean);
+  const how = form.scenario === "followup" ? " as a reply in the earlier thread" : "";
   const test = prop.setup?.dry_run ? " (test mode: saved, not sent)" : "";
-  if (!confirm(`Send this proposal to ${form.to}${test}?${extra.length ? "\n\n" + extra.join("\n") : ""}`)) return;
+  if (!confirm(`Send this email${how} to ${form.to}${files.length ? ", with " + files.join(" and ") : ", with nothing attached"}${test}?`
+               + (extra.length ? "\n\n" + extra.join("\n") : ""))) return;
   $("p-send").disabled = true; msg.className = "hint"; msg.textContent = "Sending…";
   try {
     const r = await act(() => api("/api/crm/proposals", { method: "POST", body }));
     msg.textContent = "";
     toast(r.status === "dry_run" ? "Saved in test mode, not sent." : `Proposal sent to ${r.to}.`);
-    $("f-prop").reset(); $("p-subject").value = ""; $("p-body").value = ""; $("p-attach").checked = !!prop.setup?.attachment; prop.attachTouched = false; $("p-draft-msg").textContent = "";
-    propCheck();
+    $("f-prop").reset(); $("p-subject").value = ""; $("p-body").value = ""; $("p-doc").value = "";
+    $("p-scenario").value = prop.setup.default_scenario; prop.touched = {}; prop.previous = null;
+    prop.serverChecks = { email: [], document: [] }; $("p-draft-msg").textContent = ""; $("p-known").textContent = "";
+    try { localStorage.removeItem(propKey()); } catch (e) {}
+    $("p-attach").checked = false; propScenarioChanged(); propCheck();
     state.sel = r.lead_id; go("mine", { keepSel: true });
   } catch (e) { msg.className = "note-err"; msg.textContent = e.message; }
   finally { $("p-send").disabled = false; }
