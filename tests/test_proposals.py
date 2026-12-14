@@ -93,9 +93,9 @@ AI_EMAIL = {"body": "Thank you for your time on the phone. As discussed, I've at
 
 def fake_writer(asked=None, parts=AI_PARTS, email=AI_EMAIL):
     """classifier.ask for both prompts: the proposal's parts and the email's middle."""
-    def ask(prompt, groq_model=None):
+    def ask(prompt, model=None, **kw):
         if asked is not None:
-            asked.append((prompt, groq_model))
+            asked.append((prompt, model))
         if "You write only the parts about THEM" in prompt:
             return json.dumps(parts)
         if prompt.startswith("Edit this email"):   # the editing pass hands the email back as it was
@@ -106,10 +106,10 @@ def fake_writer(asked=None, parts=AI_PARTS, email=AI_EMAIL):
 
 def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, monkeypatch):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", fake_writer(asked))
+    monkeypatch.setattr(proposals.classifier, "chat", fake_writer(asked))
     monkeypatch.setattr(config, "WRITER_MODEL", "writer-model-x")
     for who in ("asha", "admin"):   # sales and admins alike
-        r = team[who].post("/api/crm/proposals/draft", json=FORM)
+        r = team[who].post("/api/crm/proposals/draft?wait=true", json=FORM)
         assert r.status_code == 200, r.text
     d = r.json()
     assert d["subject"] == "Bulk SMS proposal for Acme SACCO" and d["body"].startswith("Hello Jane,")
@@ -129,14 +129,14 @@ def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, 
 
 
 def test_a_draft_that_fails_says_so(team, monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", lambda prompt, groq_model=None: "not json")
-    r = team["asha"].post("/api/crm/proposals/draft", json=FORM)
+    monkeypatch.setattr(proposals.classifier, "chat", lambda prompt, model=None, **kw: "not json")
+    r = team["asha"].post("/api/crm/proposals/draft?wait=true", json=FORM)
     assert r.status_code == 502 and "couldn't be written" in r.json()["detail"]
 
 
 def test_the_form_is_checked(team, outbox):
     for bad in ({"to": "not-an-email"}, {"company": " "}, {"proposal_type": "free_lunch"}, {"website": "not a site"}):
-        assert team["asha"].post("/api/crm/proposals/draft", json={**FORM, **bad}).status_code == 400, bad
+        assert team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, **bad}).status_code == 400, bad
     assert propose(team["asha"], subject="").status_code == 400
     assert propose(team["asha"], body=" ").status_code == 400
     assert outbox == []

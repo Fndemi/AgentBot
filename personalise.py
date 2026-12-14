@@ -190,7 +190,8 @@ def source_page(source, url, sources):
 def ai_check(opener, source, url, text):
     """The AI's second opinion (GROQ_MODEL, not the model that wrote it): None if the page
     supports everything the opener says, otherwise the problem. Raises if the AI call fails."""
-    raw = classifier.ask(CHECK_PROMPT.format(opener=opener, source=source, url=url, text=text[:MAX_SITE_CHARS * 2]))
+    with classifier.feature("opener check"):
+        raw = classifier.ask(CHECK_PROMPT.format(opener=opener, source=source, url=url, text=text[:MAX_SITE_CHARS * 2]))
     data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
     if data.get("supported") is True:
         return None
@@ -218,7 +219,8 @@ def generate(lead):
     site = [text for _, text in sources] + scraper.site_taglines(lead["website"])
     retry, problem = "", None
     for _ in range(ATTEMPTS):
-        raw = classifier.ask(prompt + retry, groq_model=config.WRITER_MODEL)
+        with classifier.feature("openers"):
+            raw = classifier.ask(prompt + retry, groq_model=config.WRITER_MODEL)
         data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
         out["uses"] = out["uses"] or approved_uses(data.get("uses"), lead)
         opener = " ".join(str(data.get("opener") or "").split())

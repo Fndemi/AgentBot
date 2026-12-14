@@ -5,10 +5,13 @@ list, as in test_proposals.py, and the AI by fakes."""
 import io
 import json
 import re
+import time
+from pathlib import Path
 
 import pdfplumber
 import pytest
 
+import config
 import crm
 import db
 import proposal_pdf
@@ -68,7 +71,7 @@ def email_in(prompt):
 def writer(parts_json, email_json, asked=None, edit=None):
     """classifier.ask for the three prompts: the proposal's parts, the email, and the editing
     pass (which hands the email back unchanged unless `edit` says what it returns)."""
-    def ask(prompt, groq_model=None):
+    def ask(prompt, model=None, **kw):
         if asked is not None:
             asked.append(prompt)
         if "You write only the parts about THEM" in prompt:
@@ -136,7 +139,7 @@ def test_the_industry_comes_from_the_box_the_lead_the_name_or_the_notes(texts, k
 
 def test_different_industries_get_different_guidance_in_the_prompt(monkeypatch):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
     proposals.proposal_parts(School, "school")
     proposals.proposal_parts(School, "isp")
     school, isp = asked
@@ -217,8 +220,8 @@ def test_company_names_are_tidied(raw, tidy):
 
 
 def test_the_tidy_name_is_used_everywhere(team, outbox, monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL))
-    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "company": "WATU CREDIT sacco"}).json()
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL))
+    d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "company": "WATU CREDIT sacco"}).json()
     assert d["subject"] == "Bulk SMS proposal for Watu Credit SACCO"
     assert d["document"].startswith("# Bulk SMS Proposal for Watu Credit SACCO\nPrepared for: Watu Credit SACCO")
     r = team["asha"].post("/api/crm/proposals", json={**FORM, "company": "WATU CREDIT sacco", "subject": d["subject"],
@@ -253,13 +256,13 @@ def test_a_call_when_convenient_instead_of_set_times_when_a_meeting_is_unlikely(
 
 
 def test_the_ai_parts_are_checked_and_the_notes_still_decide(monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(uses=parts()["uses"][:2]), EMAIL))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(uses=parts()["uses"][:2]), EMAIL))
     with pytest.raises(ValueError):
         proposals.proposal_parts(School, "school")
 
     class Busy(School):
         notes = "Wants messages to show their own sender name. The head is too busy to meet."
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(services=["portal", "made-up"]), EMAIL))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(services=["portal", "made-up"]), EMAIL))
     got = proposals.proposal_parts(Busy, "school")
     assert got["services"] == ["portal"] and got["own_sender_name"] and got["meeting_unlikely"]
 
@@ -268,14 +271,14 @@ def test_a_busy_ai_is_asked_again(monkeypatch):
     import requests
     calls = []
 
-    def ask(prompt, groq_model=None):
+    def ask(prompt, model=None, **kw):
         calls.append(1)
         if len(calls) == 1:
             err = requests.HTTPError("429")
             err.response = type("R", (), {"status_code": 429})()
             raise err
         return json.dumps(parts())
-    monkeypatch.setattr(proposals.classifier, "ask", ask)
+    monkeypatch.setattr(proposals.classifier, "chat", ask)
     monkeypatch.setattr(proposals, "RETRY_SECONDS", 0)
     assert proposals.proposal_parts(School, "school")["uses"] and len(calls) == 2
 
@@ -373,7 +376,7 @@ def test_the_email_checks():
 @pytest.mark.parametrize("key", SCENARIOS)
 def test_each_scenario_tells_the_ai_what_the_email_is_for(monkeypatch, key):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
 
     class Form(School):
         scenario = key
@@ -390,7 +393,8 @@ def test_each_scenario_tells_the_ai_what_the_email_is_for(monkeypatch, key):
     assert ("They don't know us yet" in prompt) == (not sc["knows_us"])
     if not sc["knows_us"]:
         assert "joined naturally to the sentence before it" in prompt and "your own words" in prompt
-    assert "Never criticise their current SMS provider" in prompt and 'never "PDF"' in prompt
+    assert ("Never criticise their current SMS provider" in prompt) == ("provider" in key)   # only where it applies
+    assert 'never "PDF"' in prompt and "Before you answer, edit your draft so it reads as one person's note" in prompt
     assert "70 to 130 words, in 3 short paragraphs" in prompt and "pricing is negotiable" in prompt
     assert 'start with "Hello Mary,"' in prompt and '"Kind regards," on its own line' in prompt
     closing = prompt.split("HOW TO CLOSE:", 1)[1].split("An example", 1)[0]
@@ -408,23 +412,22 @@ def test_each_scenario_tells_the_ai_what_the_email_is_for(monkeypatch, key):
 
 def test_when_a_call_is_unlikely_the_email_asks_for_their_number(monkeypatch):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
     proposals.write_email(School, "school", proposals.scenario("new_prospect"), [], "Asha", True, SLOTS, True)
     assert "ask for the best number to reach them" in asked[0]
 
 
 def test_redrafting_one_part_leaves_the_other_alone(team, monkeypatch, fixed_slots):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
     doc = "# Proposal\n## How SMS could help\n- **Loan reminders**: x\n- **AGM notices**: y"
-    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "part": "email", "document": doc}).json()
+    d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "email", "document": doc}).json()
     assert "document" not in d and d["body"].startswith("Hello Mary,")
-    assert len(asked) == 2 and "Loan reminders; AGM notices" in asked[0]   # written, then edited once
-    assert asked[1].startswith("Edit this email")
-    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "part": "proposal"}).json()
+    assert len(asked) == 1 and "Loan reminders; AGM notices" in asked[0]   # written and edited in one call
+    d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "proposal"}).json()
     assert "body" not in d and d["document"].startswith("# Bulk SMS Proposal")
-    assert team["asha"].post("/api/crm/proposals/draft", json={**FORM, "part": "nonsense"}).status_code == 400
-    assert team["asha"].post("/api/crm/proposals/draft", json={**FORM, "scenario": "nonsense"}).status_code == 400
+    assert team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "nonsense"}).status_code == 400
+    assert team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "scenario": "nonsense"}).status_code == 400
 
 
 def test_the_wording_checks_run_as_the_sender_edits(team):
@@ -476,8 +479,8 @@ def test_unticked_or_empty_the_proposal_isnt_attached(team, outbox):
 
 
 def test_a_follow_up_needs_an_earlier_proposal(team, outbox, monkeypatch):
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL))
-    r = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "scenario": "followup", "part": "email"})
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL))
+    r = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "scenario": "followup", "part": "email"})
     assert r.status_code == 400 and "nothing to follow up" in r.json()["detail"]
     assert send(team["asha"], scenario="followup").status_code == 400
     assert outbox == []
@@ -486,10 +489,10 @@ def test_a_follow_up_needs_an_earlier_proposal(team, outbox, monkeypatch):
 def test_a_follow_up_is_a_reply_in_the_same_thread_without_the_pdf_again(team, outbox, monkeypatch):
     assert send(team["asha"]).status_code == 200
     first = outbox[0][0]
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), {
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), {
         "body": "I wanted to follow up on the bulk SMS proposal I sent and check whether you've had a chance to "
                 "look at it. I'm happy to clarify anything in it, or adjust it to what you need."}))
-    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "scenario": "followup", "part": "email"}).json()
+    d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "scenario": "followup", "part": "email"}).json()
     assert d["subject"] == "Re: Bulk SMS proposal for Acme SACCO" and d["attach"] is False
     assert d["original"]["subject"] == "Bulk SMS proposal for Acme SACCO"
     r = send(team["asha"], scenario="followup", subject=d["subject"], body=d["body"], document="", attach_proposal=None)
@@ -562,48 +565,64 @@ EDIT_INSTRUCTION = ("Edit this email so it reads as one person's note: join chop
                     "sounds pasted in or robotic, keep every fact and the next step, don't add anything new.")
 
 
-def test_the_draft_is_edited_once_so_it_reads_as_one_note(monkeypatch, fixed_slots):
+def test_one_call_writes_the_email_and_edits_it(monkeypatch, fixed_slots):
     asked = []
-    choppy = full_email().replace("I'm writing from TalkSasa, a Kenyan bulk SMS provider, because I think SMS could help",
-                                  "I am from TalkSasa. SMS could help")
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), {"body": choppy}, asked,
-                                                            edit=lambda prompt: EMAIL))
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
     out = proposals.draft(School, USER, "email")
-    assert len(asked) == 2
-    assert asked[1].startswith(EDIT_INSTRUCTION) and choppy in asked[1]
-    assert f"these times exactly as written: {SLOTS[0]}, {SLOTS[1]}" in asked[1]
-    assert out["first_draft"] == proposals.finish_email(School, choppy)
-    assert out["body"] == proposals.finish_email(School, EMAIL["body"])
+    assert len(asked) == 1 and out["body"] == out["first_draft"] == proposals.finish_email(School, EMAIL["body"])
+    assert ("edit your draft so it reads as one person's note: join choppy sentences, remove\nanything that sounds "
+            "pasted in or robotic, keep every fact and the next step, don't add anything new") in asked[0]
 
 
-def test_an_edit_that_makes_things_worse_is_thrown_away(monkeypatch, fixed_slots):
-    worse = {"body": full_email().replace("For a school", "Our seamless platform helps. For a school")
-                                 .replace(SLOTS[0], "Monday at 9am")}
+def test_small_problems_are_shown_not_sent_back_to_the_ai(monkeypatch, fixed_slots):
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked, edit=lambda prompt: worse))
+    hype = {"body": full_email().replace("For a school", "Our seamless platform helps. For a school")}
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), hype, asked))
     out = proposals.draft(School, USER, "email")
-    assert out["body"] == proposals.finish_email(School, EMAIL["body"]) and len(asked) == 2
+    assert len(asked) == 1 and any('"seamless"' in p for p in out["problems"])
 
 
-def test_what_the_checks_find_gets_one_more_pass_and_the_better_one_is_kept(monkeypatch, fixed_slots):
+SERIOUS_CASES = {
+    "a made-up figure": ("because I think SMS could help Mwangaza Hills Academy",
+                         "because I think SMS could help Mwangaza Hills Academy's 600 pupils", "figures (600)"),
+    "no next step": (f"Would you have time for a short call on {SLOTS[0]} or {SLOTS[1]}? If neither suits you, just tell "
+                     "me a day that works better.", "Thank you for reading it.", "End with one next step"),
+}
+
+
+@pytest.mark.parametrize("case", SERIOUS_CASES)
+def test_a_serious_problem_gets_one_fix_pass_and_the_fixed_one_is_kept(monkeypatch, fixed_slots, case):
+    old, new, problem = SERIOUS_CASES[case]
+    assert old in full_email()
+    bad = {"body": full_email().replace(old, new)}
     asked = []
-    flagged = {"body": "I hope you're doing well. " + full_email().split("\n\n", 1)[1].replace(
-        "because I think SMS could help Mwangaza Hills Academy", "and I see Mwangaza Hills Academy serves 600 pupils. Our "
-        "seamless platform could help Mwangaza Hills Academy")}
-    edits = iter([flagged, EMAIL])
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), flagged, asked, edit=lambda prompt: next(edits)))
-    out = proposals.draft(School, USER, "email")
-    assert len(asked) == 3
-    assert "Also fix these problems the checks found" in asked[2]
-    for problem in ('"seamless"', "figures (600)", "repeats our research notes"):
-        assert problem in asked[2], problem
-    assert out["body"] == proposals.finish_email(School, EMAIL["body"])
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), bad, asked, edit=lambda prompt: EMAIL))
+    steps = []
+    out = proposals.draft(School, USER, "email", progress=lambda step, o: steps.append(step))
+    assert len(asked) == 2 and asked[1].startswith("Edit this email") and problem in asked[1]
+    assert out["body"] == proposals.finish_email(School, EMAIL["body"]) and steps == ["email", "polish"]
 
-def test_a_good_email_is_written_and_edited_and_nothing_more(monkeypatch, fixed_slots):
+
+def test_criticising_their_provider_is_serious(monkeypatch, fixed_slots):
+    class Provider(School):
+        scenario = "has_provider"
+    knock = {"body": full_email().replace("For a school,", "Thank you for letting me know you already have a provider, "
+                                                           "though I know it's not meeting your expectations. For a school,")}
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), EMAIL, asked))
-    out = proposals.draft(School, USER, "email")
-    assert len(asked) == 2 and out["body"] == proposals.finish_email(School, EMAIL["body"])
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), knock, asked))
+    proposals.draft(Provider, USER, "email")
+    assert len(asked) == 2 and "Don't criticise their current provider" in asked[1]
+
+
+def test_a_fix_pass_that_fails_or_fixes_nothing_keeps_the_first_draft(monkeypatch, fixed_slots):
+    bad = {"body": full_email().replace("help Mwangaza Hills Academy", "help Mwangaza Hills Academy's 600 pupils")}
+
+    def broken(prompt):
+        raise ValueError("no answer")
+    for edit in (broken, lambda prompt: bad):
+        monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), bad, None, edit=edit))
+        out = proposals.draft(School, USER, "email")
+        assert out["body"] == out["first_draft"] == proposals.finish_email(School, bad["body"])
 
 
 NOTES = ("Private day and boarding primary school in Thika. Talks to parents through WhatsApp class groups and "
@@ -635,13 +654,13 @@ def test_one_long_paragraph_is_flagged():
     assert not any("paragraphs" in w for w in proposals.check_email("s", full_email(), proposals.scenario("new_prospect"), True))
 
 
-def test_the_sender_sees_what_the_fix_pass_couldnt_mend(team, monkeypatch, fixed_slots):
+def test_the_sender_sees_what_the_checks_found(team, monkeypatch, fixed_slots):
     echo = {"body": full_email(name="Jane").replace("For a school,", "Your WhatsApp groups and printed circulars work "
                                                                     "well. For a school,")}
     asked = []
-    monkeypatch.setattr(proposals.classifier, "ask", writer(parts(), echo, asked))   # the edits change nothing
-    d = team["asha"].post("/api/crm/proposals/draft", json={**FORM, "part": "email", "notes": NOTES}).json()
-    assert len(asked) == 3 and "comes first, even if it means dropping" in asked[2]
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), echo, asked))
+    d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "email", "notes": NOTES}).json()
+    assert len(asked) == 1                                       # not serious: shown to the sender, no fix pass
     assert any('"and printed circulars"' in w for w in d["warnings"])
     live = team["asha"].post("/api/crm/proposals/check", json={**FORM, "notes": NOTES, "subject": d["subject"],
                                                                "body": d["body"]}).json()
@@ -724,12 +743,195 @@ def test_a_list_too_long_for_one_page_breaks_between_items_never_inside_one():
         assert page[0].startswith("• Use"), page[0]                                # each page starts with a whole item
 
 
-def test_a_rate_limit_waits_as_long_as_the_provider_says():
+def http_error(status, retry_after=None, message="Rate limit reached"):
     import requests
-    err = requests.HTTPError("429")
-    err.response = type("R", (), {"status_code": 429, "headers": {"retry-after": "12"}})()
-    assert proposals._wait_after(err, 1) == 12
-    err.response.headers = {"retry-after": "600"}
-    assert proposals._wait_after(err, 1) == 30
-    err.response.headers = {}
-    assert proposals._wait_after(err, 2) == proposals.RETRY_SECONDS * 2
+    err = requests.HTTPError(str(status))
+    headers = {"retry-after": retry_after} if retry_after is not None else {}
+    err.response = type("R", (), {"status_code": status, "headers": headers,
+                                  "json": lambda self: {"error": {"message": message}}})()
+    return err
+
+
+def test_a_rate_limit_waits_as_long_as_the_provider_says_up_to_20_seconds():
+    assert proposals._wait_after(http_error(429, "12")) == 12
+    assert proposals._wait_after(http_error(429, "713")) == 20
+    assert proposals._wait_after(http_error(503)) == proposals.RETRY_SECONDS
+
+
+@pytest.fixture
+def groq(monkeypatch):
+    monkeypatch.setattr(config, "AI_PROVIDER", "groq")
+    monkeypatch.setattr(config, "WRITER_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(config, "PROPOSAL_FALLBACK_MODEL", "openai/gpt-oss-20b, llama-3.3-70b-versatile")
+    monkeypatch.setattr(config, "GROQ_API_KEY", "bot-key")
+    monkeypatch.setattr(config, "GROQ_PROPOSAL_KEY", "")
+    waits = []
+    monkeypatch.setattr(proposals.time, "sleep", waits.append)
+    return waits
+
+
+def models_answering(monkeypatch, behaviour):
+    """classifier.chat where behaviour[model] is an exception to raise (every time) or absent (answers)."""
+    calls = []
+
+    def chat(prompt, model=None, **kw):
+        calls.append((model, kw))
+        if model in behaviour:
+            raise behaviour[model]
+        return writer(parts(), EMAIL)(prompt, model)
+    monkeypatch.setattr(proposals.classifier, "chat", chat)
+    return calls
+
+
+def test_a_rate_limited_model_is_waited_for_once_then_the_backup_writes_it(groq, monkeypatch, fixed_slots):
+    calls = models_answering(monkeypatch, {"openai/gpt-oss-120b": http_error(429, "713")})
+    out = proposals.draft(School, USER, "both")
+    assert groq == [20]                                          # one wait, as long as Retry-After says (at most 20s)
+    assert [m for m, _ in calls] == ["openai/gpt-oss-120b", "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+                                     "openai/gpt-oss-20b"]       # the rest of this draft goes straight to the backup
+    assert out["backup_model"] == "openai/gpt-oss-20b" and "written with the backup model" in out["notice"].lower()
+    assert out["document"] and out["body"]
+
+
+def test_a_model_that_answers_after_one_wait_is_not_a_backup(groq, monkeypatch, fixed_slots):
+    answers = iter([http_error(429, "3")])
+
+    def chat(prompt, model=None, **kw):
+        err = next(answers, None)
+        if err:
+            raise err
+        return writer(parts(), EMAIL)(prompt, model)
+    monkeypatch.setattr(proposals.classifier, "chat", chat)
+    out = proposals.draft(School, USER, "proposal")
+    assert groq == [3] and "backup_model" not in out and "notice" not in out
+
+
+def test_only_when_every_model_fails_is_it_an_error(groq, monkeypatch, fixed_slots):
+    calls = models_answering(monkeypatch, {m: http_error(429, "1", f"limit on {m}") for m in
+                                           ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile")})
+    with pytest.raises(proposals.AIUnavailable) as e:
+        proposals.draft(School, USER, "proposal")
+    assert len(calls) == 6 and "limit on llama-3.3-70b-versatile" in str(e.value) and "429" in str(e.value)
+
+
+def test_an_unreadable_answer_goes_to_the_next_model_and_a_bad_key_stops_at_once(groq, monkeypatch, fixed_slots):
+    def chat(prompt, model=None, **kw):
+        return "no json" if model == "openai/gpt-oss-120b" else writer(parts(), EMAIL)(prompt, model)
+    monkeypatch.setattr(proposals.classifier, "chat", chat)
+    assert proposals.draft(School, USER, "proposal")["backup_model"] == "openai/gpt-oss-20b" and groq == []
+    calls = models_answering(monkeypatch, {"openai/gpt-oss-120b": http_error(401, message="Invalid API Key")})
+    with pytest.raises(Exception):
+        proposals.draft(School, USER, "proposal")
+    assert len(calls) == 1
+
+
+def test_proposals_use_their_own_key_low_reasoning_and_token_caps(groq, monkeypatch, fixed_slots):
+    calls = models_answering(monkeypatch, {})
+    proposals.draft(School, USER, "both")
+    assert [kw["key"] for _, kw in calls] == ["bot-key", "bot-key"]
+    monkeypatch.setattr(config, "GROQ_PROPOSAL_KEY", "proposal-key")
+    calls.clear()
+    proposals.draft(School, USER, "both")
+    assert [kw["key"] for _, kw in calls] == ["proposal-key", "proposal-key"]
+    assert [(kw["max_tokens"], kw["name"]) for _, kw in calls] == [(2500, "proposal"), (800, "proposal email")]
+    assert all(kw["low_reasoning"] for _, kw in calls)
+
+
+def test_with_ollama_there_is_no_backup_model(monkeypatch):
+    monkeypatch.setattr(config, "AI_PROVIDER", "ollama")
+    assert proposals.proposal_models() == [config.WRITER_MODEL]
+
+
+def test_the_prompts_carry_only_what_applies(monkeypatch, fixed_slots):
+    asked = []
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
+
+    class Bare(School):
+        website, notes, history = "", "", ""
+    proposals.draft(Bare, USER, "both")
+    doc_prompt, email_prompt = asked
+    assert "Website:" not in doc_prompt and "What's happened so far" not in doc_prompt
+    assert '"reseller"' not in doc_prompt and "meeting_unlikely" not in doc_prompt and '"sender_name"' in doc_prompt
+    assert "What's happened so far wins" not in email_prompt and "Never criticise" not in email_prompt
+
+    class Full(School):
+        notes = "An ISP that wants to resell SMS to its own clients."
+        history = "They already have a sender name registered."
+        scenario = "has_provider"
+    asked.clear()
+    proposals.draft(Full, USER, "both")
+    doc_prompt, email_prompt = asked
+    assert '"reseller"' in doc_prompt and "meeting_unlikely" in doc_prompt and '"sender_name"' not in doc_prompt
+    assert "own_sender_name" not in doc_prompt
+    assert "What's happened so far wins" in email_prompt and "Never criticise" in email_prompt
+
+
+# ---------------------------------------------------------------- drafting in the background
+
+def wait_for(client, job, seconds=10):
+    seen = [job["step"]]
+    end = time.time() + seconds
+    while job["status"] == "running" and time.time() < end:
+        time.sleep(0.02)
+        job = client.get(f"/api/crm/proposals/draft/{job['job']}").json()
+        seen.append(job["step"])
+    return job, seen
+
+
+def test_a_draft_starts_at_once_and_is_followed_until_it_is_done(team, monkeypatch, fixed_slots):
+    import threading
+    gate = threading.Event()
+    slow = writer(parts(), EMAIL)
+
+    def chat(prompt, model=None, **kw):
+        if "the email that goes with" in prompt:
+            gate.wait(5)                          # the email waits until the test has seen the proposal
+        return slow(prompt, model)
+    monkeypatch.setattr(proposals.classifier, "chat", chat)
+    r = team["asha"].post("/api/crm/proposals/draft", json=FORM)
+    assert r.status_code == 200
+    job = r.json()
+    assert job["status"] == "running" and job["job"] and "body" not in (job["result"] or {})
+    end = time.time() + 5
+    while not (job["result"] or {}).get("document") and time.time() < end:
+        time.sleep(0.02)
+        job = team["asha"].get(f"/api/crm/proposals/draft/{job['job']}").json()
+    assert job["status"] == "running" and job["step"] == "Writing the email…"
+    assert job["result"]["document"].startswith("# Bulk SMS Proposal") and "body" not in job["result"]   # filled first
+    gate.set()
+    job, _ = wait_for(team["asha"], job)
+    assert job["status"] == "done" and job["result"]["body"].startswith("Hello ") and job["result"]["subject"]
+    assert team["admin"].get(f"/api/crm/proposals/draft/{job['job']}").status_code == 404    # someone else's job
+
+
+def test_a_failed_draft_says_why(team, monkeypatch, fixed_slots):
+    def chat(prompt, model=None, **kw):
+        raise ValueError("the model said nothing")
+    monkeypatch.setattr(proposals.classifier, "chat", chat)
+    job, _ = wait_for(team["asha"], team["asha"].post("/api/crm/proposals/draft", json=FORM).json())
+    assert job["status"] == "failed" and "the model said nothing" in job["error"] and "Try again" in job["error"]
+
+
+def test_jobs_expire_after_10_minutes(team, monkeypatch, fixed_slots):
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL))
+    job, _ = wait_for(team["asha"], team["asha"].post("/api/crm/proposals/draft", json=FORM).json())
+    proposals._jobs[job["job"]]["started"] -= 9 * 60
+    assert team["asha"].get(f"/api/crm/proposals/draft/{job['job']}").status_code == 200
+    proposals._jobs[job["job"]]["started"] -= 2 * 60
+    r = team["asha"].get(f"/api/crm/proposals/draft/{job['job']}")
+    assert r.status_code == 404 and "expired" in r.json()["detail"] and job["job"] not in proposals._jobs
+
+
+def test_the_page_follows_the_job_every_2_seconds():
+    page = (Path(proposals.__file__).parent / "static" / "crm.html").read_text(encoding="utf-8")
+    js = page[page.index("async function propDraft"):page.index('$("p-draft").onclick')]
+    assert 'api("/api/crm/proposals/draft/" + job.job)' in js and "sleep(2000)" in js
+    assert "Retry" in js and "job.result.notice" in js and "propFill(job.result)" in js
+
+
+def test_call_times_written_with_a_space_are_written_as_offered():
+    text = full_email().replace("10am", "10 am").replace("2pm", "2 PM")
+    assert proposals.finish_email(School, text) == proposals.finish_email(School, full_email())
+    assert not any("call times" in p for p in proposals.email_problems(
+        "s", proposals.finish_email(School, full_email().replace("10am", "10 am")), proposals.scenario("new_prospect"),
+        True, proposals.known_numbers(SLOTS), SLOTS))

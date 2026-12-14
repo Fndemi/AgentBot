@@ -64,6 +64,11 @@ GROQ_MODEL = env("GROQ_MODEL", "openai/gpt-oss-20b")      # labels replies (clas
 USE_AI_OPENER = env("USE_AI_OPENER", "false").strip().lower() == "true"
 # Writes openers and picks uses (personalise.py) when AI_PROVIDER is groq.
 WRITER_MODEL = env("WRITER_MODEL", "llama-3.3-70b-versatile")
+# Proposals (CRM, proposals.py) on Groq: their own key if set, so drafting doesn't use up the
+# limits the bot's reply labels and openers need; and the models tried, in order, when
+# WRITER_MODEL is rate-limited (each Groq model has its own limits).
+GROQ_PROPOSAL_KEY = env("GROQ_PROPOSAL_KEY")
+PROPOSAL_FALLBACK_MODEL = env("PROPOSAL_FALLBACK_MODEL", "openai/gpt-oss-20b,llama-3.3-70b-versatile")
 
 # Telegram alerts
 TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN")

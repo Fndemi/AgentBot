@@ -21,13 +21,16 @@ its email domain goes on the do-not-contact list, so the bot's own templates and
 stop for that company. Proposals are not in the sent table, so they never count toward
 DAILY_LIMIT or GROUP_DAILY_LIMIT.
 """
+import contextvars
 import html
 import imaplib
 import json
 import re
 import smtplib
 import ssl
+import threading
 import time
+import uuid
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
@@ -135,7 +138,12 @@ UNLIKELY_MEETING = re.compile(r"\b(won'?t|will not|unlikely to|doesn'?t want to|
                               re.I)
 OWN_NAME = re.compile(r"\b(own|their|its|our|his|her) (sender ?(name|id)|name)\b|\bsender ?(name|id)\b|\bbrand(ed)?\b", re.I)
 SERVICES = ("portal", "api", "otp", "sender_name", "reseller")
-RETRY_SECONDS = 8            # wait before asking the AI again after a rate limit (x1, then x2)
+RETRY_SECONDS = 8            # wait before asking the same model again after a busy reply without Retry-After
+MAX_RETRY_AFTER = 20         # the longest wait Groq's Retry-After is honoured for, once per model
+PROPOSAL_TOKENS = 2500       # the most a model may write (reasoning included) for the proposal's parts
+EMAIL_TOKENS = 800           # ... for an email, or the pass that fixes one
+# what the checks find that is worth one more AI call: a made-up figure, no next step, knocking their provider
+SERIOUS = ("It has figures", "End with one next step", "Don't criticise")
 
 # What no email or proposal from us says. "I hope ..." openers are taken out of a draft; the
 # rest are flagged for the sender.
@@ -438,6 +446,8 @@ def finish_email(form, text):
     text = _clean_text(text or "", 4000)
     text = OPENERS.sub("", text)
     text = re.sub(r"\b(proposal) PDF\b|\bPDF (proposal)\b", lambda m: m.group(1) or m.group(2), text, flags=re.I)
+    # "10 am", "2 PM": written as the call times are ("10am", "2pm")
+    text = re.sub(r"\b(\d{1,2}(?::\d{2})?) ?([ap]m)\b", lambda m: m.group(1) + m.group(2).lower(), text, flags=re.I)
     # a greeting or sign-off run into the text: "Hello Mary, I'm ..." / "... time? Kind regards,"
     text = re.sub(r"^((?:hello|hi|dear)\b[^,\n]{0,40},)[ \t]+(?=\S)", r"\1\n\n", text, flags=re.I)
     text = re.sub(r"([.?!])[ \t]+((?:kind|best|warm) regards,?)[ \t]*$", r"\1\n\n\2", text, flags=re.I | re.M)
@@ -466,11 +476,15 @@ def subject_for(sc, company, original=None):
 # ---------------------------------------------------------------- the prompts
 
 def _about(form, guide):
-    return (f"Company: {_clean_line(form.company, 200)}\n"
-            f"Website: {_clean_line(form.website, 200) or '(not given)'}\n"
-            f"Industry: {guide.get('label')}\n"
-            f"About them, from our salesperson: \"\"\"{(form.notes or '').strip()[:3000] or '(nothing yet)'}\"\"\"\n"
-            f"What's happened so far with them: \"\"\"{(getattr(form, 'history', '') or '').strip()[:3000] or '(nothing)'}\"\"\"")
+    """The organisation, for a prompt: only the lines there is something to say in."""
+    lines = [f"Company: {_clean_line(form.company, 200)}"]
+    if _clean_line(form.website, 200):
+        lines.append(f"Website: {_clean_line(form.website, 200)}")
+    lines.append(f"Industry: {guide.get('label')}")
+    lines.append(f"About them, from our salesperson: \"\"\"{(form.notes or '').strip()[:3000] or '(nothing yet)'}\"\"\"")
+    if (getattr(form, 'history', '') or '').strip():
+        lines.append(f"What's happened so far with them: \"\"\"{form.history.strip()[:3000]}\"\"\"")
+    return "\n".join(lines)
 
 
 PROPOSAL_PROMPT = """You help write a bulk SMS proposal from TalkSasa, a Kenyan bulk SMS provider, to one organisation.
@@ -502,15 +516,15 @@ write them (for example M-Pesa). Titles in sentence case.
   {audience}, with [square-bracket placeholders] for names, amounts, dates and codes, and no real figures.
   It must not ask the reader to reply to the SMS, dial a code or open a link, nor mention penalties,
   late fees or rules the notes don't mention.
-- "services": which of these to propose, in order, only those that fit them: "portal" (sending from a
-  web portal), "api" (their own system sends messages), "otp" (OTP codes and transaction alerts),
-  "sender_name" (messages show their own name), "reseller" (only if they sell SMS to their own clients).
-- "own_sender_name": true if their own name on the messages clearly matters (they write to customers,
-  members or parents under their own name).
-- "meeting_unlikely": true only if the notes or what's happened so far say they are unlikely to take
-  a call at a set time (too busy, no meetings, prefer to be called when convenient).
+- "services": which of these to propose, in order, only those that fit them: {services}.{extra}
 Return ONLY JSON: {{"need": "...", "uses": [{{"title": "...", "text": "..."}}],
-"example_sms": "...", "services": ["portal"], "own_sender_name": false, "meeting_unlikely": false}}"""
+"example_sms": "...", "services": ["portal"]{extra_keys}}}"""
+
+SERVICE_CHOICES = {
+    "portal": '"portal" (sending from a web portal)', "api": '"api" (their own system sends messages)',
+    "otp": '"otp" (OTP codes and transaction alerts)', "sender_name": '"sender_name" (messages show their own name)',
+    "reseller": '"reseller" (they sell SMS to their own clients)'}
+RESELLS = re.compile(r"\b(resell|reseller|resale|sell (sms|bulk sms|messages) to)\b", re.I)
 
 
 EMAIL_PROMPT = """You write the email that goes with a bulk SMS proposal from {sender} at TalkSasa to {to_whom}.
@@ -521,10 +535,7 @@ THE ORGANISATION:
 {about}
 
 WHERE WE ARE WITH THEM: {label}
-{guidance}
-What's happened so far wins over this where the two disagree (for example, if it says they agreed
-to receive a proposal, this is sharing a proposal, not a cold introduction). You may refer to it
-naturally, e.g. "Thank you for letting me know you already have a provider".
+{guidance}{history_rule}
 
 ABOUT US: {intro}
 SMS uses that fit them (name one to three, in your own words): {uses}
@@ -544,12 +555,19 @@ Rules:
   "cutting-edge", "innovative", "transformative", "robust", "comprehensive", "instant". No exclamation marks.
 - No figures or client names and no prices, though you may say our pricing is negotiable. No claims
   about speed, uptime or being better than anyone.
-- Never criticise their current SMS provider or suggest it isn't working.
-- Don't read our research notes back to them: at most one short, natural remark about what they do.
+{provider_rule}- Don't read our research notes back to them: at most one short, natural remark about what they do.
 - Never invent anything about them, or about a conversation, that isn't written above, and don't
   say when anything happened (no "earlier this week", "last month").
 - Call it "the attached proposal" or "our proposal"; never "PDF".
+Before you answer, edit your draft so it reads as one person's note: join choppy sentences, remove
+anything that sounds pasted in or robotic, keep every fact and the next step, don't add anything new.
+Joining sentences must not make long ones: none over about 30 words.
 Return ONLY JSON: {{"body": "..."}}"""
+
+HISTORY_RULE = """
+What's happened so far wins over this where the two disagree (for example, if it says they agreed
+to receive a proposal, this is sharing a proposal, not a cold introduction). You may refer to it
+naturally, e.g. "Thank you for letting me know you already have a provider"."""
 
 
 EDIT_PROMPT = """Edit this email so it reads as one person's note: join choppy sentences, remove anything that
@@ -565,28 +583,78 @@ THE EMAIL:
 Return ONLY JSON: {{"body": "..."}}"""
 
 
-def _wait_after(error, attempt):
-    """How long to wait before asking again: what the provider's Retry-After says (a per-minute
-    token limit), at most 30 seconds, else RETRY_SECONDS times the attempt."""
+class AIUnavailable(Exception):
+    """Every model asked failed."""
+
+
+# per draft: the models it was written with (so a backup model can be named), and the ones that
+# stayed busy, which the rest of the draft doesn't wait for again
+_models_used = contextvars.ContextVar("proposal_models_used", default=None)
+_models_busy = contextvars.ContextVar("proposal_models_busy", default=None)
+
+
+def proposal_models():
+    """WRITER_MODEL, then PROPOSAL_FALLBACK_MODEL's models in order (Groq only: each has its own
+    rate limits)."""
+    models = [config.WRITER_MODEL]
+    if config.AI_PROVIDER == "groq":
+        models += [m.strip() for m in (config.PROPOSAL_FALLBACK_MODEL or "").split(",") if m.strip()]
+    return list(dict.fromkeys(models))
+
+
+def _wait_after(error):
+    """How long to wait before asking the same model again: Groq's Retry-After (a per-minute
+    limit) up to MAX_RETRY_AFTER seconds, else RETRY_SECONDS."""
     headers = getattr(getattr(error, "response", None), "headers", None) or {}
     try:
-        return min(30.0, max(0.0, float(headers.get("retry-after"))))
+        return min(float(MAX_RETRY_AFTER), max(0.0, float(headers.get("retry-after"))))
     except (TypeError, ValueError):
-        return RETRY_SECONDS * attempt
+        return RETRY_SECONDS
 
 
-def _ask_json(prompt):
-    """The writer model's JSON answer. A busy provider (rate limit, a 5xx) is tried again a
-    couple of times, a few seconds apart, as the reply classifier does."""
-    for attempt in (1, 2, 3, 4):
-        try:
-            raw = classifier.ask(prompt, groq_model=config.WRITER_MODEL)
-            break
-        except Exception as e:
-            if attempt == 4 or not classifier.transient(e):
-                raise
-            time.sleep(_wait_after(e, attempt))
-    return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+def _why(error):
+    """A short reason a call failed, with Groq's own message when it gave one."""
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    try:
+        message = response.json()["error"]["message"]
+    except Exception:
+        message = str(error)
+    return (f"{status} " if status else f"{type(error).__name__}: ") + re.sub(r"\s+", " ", message)[:160]
+
+
+def _ask_json(prompt, max_tokens=EMAIL_TOKENS, name="proposal"):
+    """The JSON a model answers with. Proposals use GROQ_PROPOSAL_KEY when it is set, so they
+    don't compete with the bot. A busy model (429, 5xx, timeout) is waited for once, as long as
+    its Retry-After says (at most MAX_RETRY_AFTER seconds); if it fails again, or answers with
+    something that isn't JSON, the next of proposal_models() is asked. Raises AIUnavailable
+    only when every model failed; a rejected key fails at once."""
+    key = config.GROQ_PROPOSAL_KEY or config.GROQ_API_KEY
+    failures = []
+    busy = _models_busy.get()
+    models = proposal_models()
+    for model in [m for m in models if busy is None or m not in busy] or models:
+        for attempt in (1, 2):
+            try:
+                raw = classifier.chat(prompt, model=model, key=key, max_tokens=max_tokens, low_reasoning=True, name=name)
+                data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+                if not isinstance(data, dict):
+                    raise ValueError("the answer wasn't a JSON object")
+            except Exception as e:
+                if getattr(getattr(e, "response", None), "status_code", None) in (401, 403):
+                    raise
+                if attempt == 1 and classifier.transient(e):
+                    time.sleep(_wait_after(e))
+                    continue
+                failures.append(f"{model}: {_why(e)}")
+                if busy is not None:
+                    busy.add(model)
+                break
+            used = _models_used.get()
+            if used is not None:
+                used.append(model)
+            return data
+    raise AIUnavailable("every AI model failed (" + "; ".join(failures) + ")")
 
 
 def _industry_key(form, lead_industry=""):
@@ -596,22 +664,42 @@ def _industry_key(form, lead_industry=""):
 def proposal_parts(form, industry):
     """What the AI writes for the proposal document, checked."""
     guide = industries()[industry]
+    notes = f"{form.notes or ''}\n{getattr(form, 'history', '') or ''}"
     prompt = PROPOSAL_PROMPT.format(
         about=_about(form, guide), audience=guide.get("audience") or "customers", focus=guide.get("focus") or "",
-        uses="; ".join(guide.get("uses") or []), avoid=f"Note: {guide['avoid']}" if guide.get("avoid") else "")
-    data = _ask_json(prompt)
+        uses="; ".join(guide.get("uses") or []), avoid=f"Note: {guide['avoid']}" if guide.get("avoid") else "",
+        **_proposal_options(form, notes))
+    data = _ask_json(prompt, PROPOSAL_TOKENS, "proposal")
     uses = []
     for u in data.get("uses") or []:
         if isinstance(u, dict) and str(u.get("title", "")).strip() and str(u.get("text", "")).strip():
             uses.append({"title": _clean_line(str(u["title"]), 60), "text": _unhurried(_clean_line(str(u["text"]), 240))})
     if len(uses) < 3:
         raise ValueError("the AI's answer had fewer than 3 uses")
-    notes = f"{form.notes or ''}\n{getattr(form, 'history', '') or ''}"
     return {"industry": industry, "need": need_lines(str(data.get("need") or ""), form.notes or ""), "uses": uses[:4],
             "example_sms": _unhurried(_clean_line(str(data.get("example_sms") or ""), 200)),
             "services": [s for s in data.get("services") or [] if s in SERVICES],
             "own_sender_name": bool(data.get("own_sender_name")) or bool(OWN_NAME.search(notes)),
             "meeting_unlikely": bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))}
+
+
+def _proposal_options(form, notes):
+    """The parts of the proposal prompt that apply to this organisation, so the prompt carries
+    nothing it doesn't need: reseller terms only for someone who resells, sender names only for
+    someone who hasn't one, and the question of a meeting only when there are notes to judge by."""
+    choices = [k for k in SERVICES if k != "reseller" or RESELLS.search(notes) or getattr(form, "proposal_type", "") == "reseller"]
+    if HAS_SENDER_NAME.search(notes):
+        choices.remove("sender_name")
+    extra, keys = "", ""
+    if "sender_name" in choices:
+        extra += ('\n- "own_sender_name": true if their own name on the messages clearly matters (they write to '
+                  'customers, members or parents under their own name).')
+        keys += ', "own_sender_name": false'
+    if notes.strip():
+        extra += ('\n- "meeting_unlikely": true only if the notes or what\'s happened so far say they are unlikely '
+                  'to take a call at a set time (too busy, no meetings, prefer to be called when convenient).')
+        keys += ', "meeting_unlikely": false'
+    return {"services": ", ".join(SERVICE_CHOICES[k] for k in choices), "extra": extra, "extra_keys": keys}
 
 
 def _unhurried(text):
@@ -663,20 +751,23 @@ def write_email(form, industry, sc, uses, sender_name, attach, slots, unlikely, 
         to_whom=f"{contact} at {_clean_line(form.company, 200)}" if contact else f"someone at {_clean_line(form.company, 200)}",
         about=_about(form, guide), label=sc.get("label"), guidance=str(sc.get("guidance") or "").strip(), intro=intro,
         uses="; ".join(uses or guide.get("uses") or []), attachment=attachment, closing=closing,
-        example=_fill_slots(str(sc.get("example") or "").strip(), slots), greeting=greeting(form))
-    body = finish_email(form, str(_ask_json(prompt).get("body") or ""))
+        example=_fill_slots(str(sc.get("example") or "").strip(), slots), greeting=greeting(form),
+        history_rule=HISTORY_RULE if (getattr(form, "history", "") or "").strip() else "",
+        provider_rule="- Never criticise their current SMS provider or suggest it isn't working.\n"
+                      if "provider" in sc["key"] else "")
+    body = finish_email(form, str(_ask_json(prompt, EMAIL_TOKENS, "proposal email").get("body") or ""))
     if len(body.split()) < 25:
         raise ValueError("the AI's email was empty or too short")
     return body
 
 
 def edit_email(form, body, slots, unlikely, problems=()):
-    """One more pass by the AI over a drafted email, to make it read as one person's note."""
+    """One more pass by the AI over a drafted email, to fix what the checks found."""
     times = "none (it asks for their number)" if unlikely else f"{slots[0]}, {slots[1]}"
     extra = ("\nAlso fix these problems the checks found. Fixing them comes first, even if it means dropping or "
              "rewording a phrase:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
     prompt = EDIT_PROMPT.format(times=times, problems=extra, email=body)
-    return finish_email(form, str(_ask_json(prompt).get("body") or ""))
+    return finish_email(form, str(_ask_json(prompt, EMAIL_TOKENS, "proposal fix").get("body") or ""))
 
 
 def _clean_text(text, limit):
@@ -784,9 +875,32 @@ def check_document(text):
     return ["Reads like marketing copy: " + ", ".join(f'"{c}"' for c in cliches) + "."] if cliches else []
 
 
-def draft(form, user=None, part="both", lead_industry="", original=None):
+def serious(problems):
+    """The problems worth another AI call (SERIOUS)."""
+    return [p for p in problems if p.startswith(SERIOUS)]
+
+
+def _note_backup(out, used):
+    backup = list(dict.fromkeys(m for m in used if m != config.WRITER_MODEL))
+    if backup:
+        out["backup_model"] = ", ".join(backup)
+        out["notice"] = f"Written with the backup model ({', '.join(backup)}): read it through with extra care."
+
+
+def draft(form, user=None, part="both", lead_industry="", original=None, progress=None):
     """The proposal document and its email, either or both, as the AI and the facts file make them.
-    {"document", "subject", "body", "slots", "industry", "scenario", "attach", ...}."""
+    {"document", "subject", "body", "slots", "industry", "scenario", "attach", ...}. progress(step,
+    out), if given, hears "proposal", "email" and "polish" as each starts, with what's ready so far."""
+    used = []
+    tokens = _models_used.set(used), _models_busy.set(set())
+    try:
+        return _draft(form, user, part, lead_industry, original, progress or (lambda step, out: None), used)
+    finally:
+        _models_used.reset(tokens[0])
+        _models_busy.reset(tokens[1])
+
+
+def _draft(form, user, part, lead_industry, original, progress, used):
     sc = scenario(getattr(form, "scenario", "") or DEFAULT_SCENARIO)
     industry = _industry_key(form, lead_industry)
     slots = list(slots_for(form.to))
@@ -795,6 +909,7 @@ def draft(form, user=None, part="both", lead_industry="", original=None):
            "scenario": sc["key"], "attach": bool(sc.get("attach"))}
     parts = None
     if part in ("both", "proposal"):
+        progress("proposal", out)
         parts = proposal_parts(form, industry)
         out["document"] = compose_document(form, parts, slots, sender=user)
         out["uses"] = [u["title"] for u in parts["uses"]]
@@ -810,24 +925,23 @@ def draft(form, user=None, part="both", lead_industry="", original=None):
         def problems_in(text):
             return email_problems(subject, text, sc, attach, known, slots, unlikely, form.notes or "", company)
 
+        _note_backup(out, used)
+        progress("email", out)
+        # one call writes the email and edits it so it reads as one person's note
         first = write_email(form, industry, sc, uses, sender, attach, slots, unlikely, original)
         body = first
-        try:   # one editing pass, so it reads as one person's note; kept unless it made things worse
-            edited = edit_email(form, first, slots, unlikely)
-            if len(problems_in(edited)) <= len(problems_in(first)):
-                body = edited
-        except Exception:
-            pass
         problems = problems_in(body)
-        if problems:   # then the checks: one more pass to fix what they found, the better one kept
+        if serious(problems):   # a made-up figure, no next step, or knocking their provider: one pass to fix it
+            progress("polish", {**out, "subject": subject, "body": body})
             try:
                 again = edit_email(form, body, slots, unlikely, problems)
-                if len(problems_in(again)) < len(problems):
+                if len(serious(problems_in(again))) < len(serious(problems)):
                     body = again
-            except Exception:
+            except Exception:   # the first draft stands
                 pass
         out["subject"], out["body"], out["first_draft"] = subject, body, first
         out["problems"] = problems_in(body)   # what's still left, for the sender to see
+    _note_backup(out, used)
     return out
 
 
@@ -1187,9 +1301,37 @@ def lookup(to: str, user=Depends(crm.current_user)):
     return out
 
 
-@router.post("/api/crm/proposals/draft")
-def make_draft(form: DraftIn, user=Depends(crm.current_user)):
-    """Draft the proposal document, its email or both. Never sends or records anything."""
+# ---------------------------------------------------------------- drafting in the background
+# A draft takes several AI calls, longer than a browser or proxy waits for one request: POST
+# /draft starts it in a thread and answers with a job id at once, and the page asks about the
+# job every 2 seconds. Jobs live in this process's memory (start.py runs one web process) and
+# are forgotten JOB_MINUTES after they start.
+
+JOB_MINUTES = 10
+STEPS = {"start": "Starting…", "proposal": "Writing the proposal…", "email": "Writing the email…",
+         "polish": "Polishing…"}
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+def _expire_jobs(now=None):
+    now = now or time.time()
+    with _jobs_lock:
+        for key in [k for k, j in _jobs.items() if now - j["started"] > JOB_MINUTES * 60]:
+            del _jobs[key]
+
+
+def _job_view(job):
+    """What the page sees of a job: its status, the step it's on, what's ready, the error."""
+    out = {"job": job["id"], "status": job["status"], "step": STEPS.get(job["step"], job["step"]),
+           "part": job["part"], "result": job["result"]}
+    if job["error"]:
+        out["error"] = job["error"]
+    return out
+
+
+def _draft_prep(form, user):
+    """Check the form and gather what a draft needs (in the request, so mistakes show at once)."""
     to = _check_form(form)
     if form.part not in ("both", "proposal", "email"):
         raise HTTPException(400, "Draft the proposal, the email or both.")
@@ -1200,11 +1342,12 @@ def make_draft(form: DraftIn, user=Depends(crm.current_user)):
         lead = match_lead(c, to, user)
         if lead is not None and crm._sees(user, lead):
             lead_industry = lead["industry"] or ""
-    try:
-        out = draft(form, user, form.part, lead_industry, original)
-    except Exception as e:
-        raise HTTPException(502, f"The draft couldn't be written ({type(e).__name__}: {str(e)[:200]}). "
-                                 "Try again, or write it yourself.")
+    return original, lead_industry
+
+
+def _finished(out, user, original):
+    """A draft (or the part of it that's ready) with its numbers checked, as the page shows it."""
+    out = dict(out)
     known = known_numbers(out["slots"], [today_text()] + _sender_numbers(user))
     if original:
         known |= set(numbers_in(original["subject"]))
@@ -1217,6 +1360,61 @@ def make_draft(form: DraftIn, user=Depends(crm.current_user)):
         out["document_warnings"] = warnings_for("", out["document"], known) + check_document(out["document"])
     out["known_numbers"] = sorted(known)
     return out
+
+
+def _failure(e):
+    return (f"The draft couldn't be written ({type(e).__name__}: {str(e)[:300]}). "
+            "Try again, or write it yourself.")
+
+
+def _run_job(job, form, user, original, lead_industry):
+    def progress(step, out):
+        with _jobs_lock:
+            job["step"] = step
+            if "document" in out:   # what's ready so far: the page fills that box now
+                job["result"] = _finished({k: v for k, v in out.items() if k not in ("body", "subject", "problems")},
+                                          user, original)
+    try:
+        out = draft(form, user, form.part, lead_industry, original, progress)
+        result = _finished(out, user, original)
+        with _jobs_lock:
+            job.update(status="done", step="done", result=result)
+    except Exception as e:
+        with _jobs_lock:
+            job.update(status="failed", error=_failure(e))
+
+
+@router.post("/api/crm/proposals/draft")
+def make_draft(form: DraftIn, wait: bool = False, user=Depends(crm.current_user)):
+    """Start drafting the proposal document, its email or both: {"job": id, ...} at once, the
+    work in the background (GET /draft/{job} for progress). With ?wait=true (scripts) it answers
+    with the draft itself instead. Never sends or records anything."""
+    original, lead_industry = _draft_prep(form, user)
+    if wait:
+        try:
+            return _finished(draft(form, user, form.part, lead_industry, original), user, original)
+        except Exception as e:
+            raise HTTPException(502, _failure(e))
+    _expire_jobs()
+    job = {"id": uuid.uuid4().hex, "user": user["id"], "part": form.part, "status": "running", "step": "start",
+           "result": None, "error": "", "started": time.time()}
+    with _jobs_lock:
+        _jobs[job["id"]] = job
+    threading.Thread(target=_run_job, args=(job, form, user, original, lead_industry), daemon=True,
+                     name=f"proposal-draft-{job['id'][:8]}").start()
+    with _jobs_lock:
+        return _job_view(job)
+
+
+@router.get("/api/crm/proposals/draft/{job_id}")
+def draft_job(job_id: str, user=Depends(crm.current_user)):
+    """A draft job's progress: status running / done / failed, the step, what's ready, the error."""
+    _expire_jobs()
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None or job["user"] != user["id"]:
+            raise HTTPException(404, f"That draft has expired (drafts are kept for {JOB_MINUTES} minutes). Draft it again.")
+        return _job_view(job)
 
 
 class CheckIn(ProposalForm):

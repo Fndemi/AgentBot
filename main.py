@@ -30,6 +30,7 @@
   python main.py bounces [days]          bounces in the last N days (default 30): by email type, lead source, step; top reasons
   python main.py score-report [days]     emailed, replied, interested, meetings by score band, scoring reason,
                                          niche, source, variant, contact type, company age (default all time)
+  python main.py ai-usage                today's AI calls and tokens, by model and feature (labels, openers, proposals...)
   python main.py unsubscribe a@b.com     manually opt someone out
   python main.py export [folder]         write leads.csv, events.csv and replies.csv (joined on lead_id)
 """
@@ -188,6 +189,9 @@ def main():
         print(f"Bounces: {bounced} of {emailed} companies emailed in the last "
               f"{config.BOUNCE_WINDOW_DAYS} days ({rate}, limit "
               f"{config.BOUNCE_LIMIT_PERCENT:g}%)" + (" - SENDING PAUSED" if sender.bounce_gate() else ""))
+    elif cmd == "ai-usage":
+        import ailog
+        print(ailog.report())
     elif cmd == "unsubscribe" and args:
         db.unsubscribe(args[0])
         print(f"{args[0]} unsubscribed.")

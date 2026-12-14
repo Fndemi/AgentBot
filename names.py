@@ -350,7 +350,8 @@ def ask_ai(names, domain, text):
     answers with anything but one of their numbers)."""
     listed = "\n".join(f"{i}. {n.full}" for i, n in enumerate(names, 1))
     try:
-        raw = classifier.ask_with_retry(CHOOSE_PROMPT.format(website=domain, names=listed, text=(text or "")[:MAX_TEXT]))
+        with classifier.feature("names"):
+            raw = classifier.ask_with_retry(CHOOSE_PROMPT.format(website=domain, names=listed, text=(text or "")[:MAX_TEXT]))
         choice = json.loads(raw).get("choice")
         return names[int(choice) - 1] if str(choice).strip().isdigit() and 1 <= int(choice) <= len(names) else None
     except Exception:

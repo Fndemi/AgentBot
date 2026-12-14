@@ -72,9 +72,10 @@ def site_niche(lead):
     if not text:
         return None, "website couldn't be read"
     niches = approved_niches()
-    raw = classifier.ask_with_retry(PROMPT.format(
-        niches="\n".join(f"- {n}: {DESCRIPTIONS.get(n, n.replace('_', ' '))}" for n in niches),
-        company=lead.get("company") or "", website=lead.get("website") or "", text=text[:MAX_TEXT]))
+    with classifier.feature("niche check"):
+        raw = classifier.ask_with_retry(PROMPT.format(
+            niches="\n".join(f"- {n}: {DESCRIPTIONS.get(n, n.replace('_', ' '))}" for n in niches),
+            company=lead.get("company") or "", website=lead.get("website") or "", text=text[:MAX_TEXT]))
     answer = json.loads(raw)
     niche = str(answer.get("niche") or "").strip().lower()
     if niche != NONE and niche not in niches:

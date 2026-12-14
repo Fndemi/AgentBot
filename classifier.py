@@ -1,4 +1,6 @@
 """Labels a reply using a local Ollama model or the Groq free tier."""
+import contextlib
+import contextvars
 import json
 import re
 import time
@@ -31,24 +33,82 @@ Reply:
 \"\"\"{text}\"\"\""""
 
 
+# Which feature an AI call is for, for the usage log (ailog.py): set with `with feature("labels"):`
+_feature = contextvars.ContextVar("ai_feature", default="other")
+
+
+@contextlib.contextmanager
+def feature(name):
+    token = _feature.set(name)
+    try:
+        yield
+    finally:
+        _feature.reset(token)
+
+
+def _log(model, usage, started, error=None, name=None):
+    import ailog
+    ailog.record(name or _feature.get(), model, usage or {}, time.monotonic() - started, error)
+
+
 def _ask_ollama(prompt):
-    r = requests.post(f"{config.OLLAMA_URL}/api/generate", json={
-        "model": config.OLLAMA_MODEL, "prompt": prompt,
-        "stream": False, "format": "json", "options": {"temperature": 0},
-    }, timeout=120)
-    r.raise_for_status()
-    return r.json()["response"]
+    started = time.monotonic()
+    try:
+        r = requests.post(f"{config.OLLAMA_URL}/api/generate", json={
+            "model": config.OLLAMA_MODEL, "prompt": prompt,
+            "stream": False, "format": "json", "options": {"temperature": 0},
+        }, timeout=120)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        _log(config.OLLAMA_MODEL, {}, started, e)
+        raise
+    _log(config.OLLAMA_MODEL, {"prompt_tokens": data.get("prompt_eval_count"),
+                               "completion_tokens": data.get("eval_count")}, started)
+    return data["response"]
+
+
+def reasoning_model(model):
+    """gpt-oss models think before they answer; they are asked to think briefly."""
+    return (model or "").startswith("openai/gpt-oss")
+
+
+def chat(prompt, model=None, key=None, max_tokens=None, low_reasoning=False, name=None):
+    """One call to the configured provider; returns its JSON text. On Groq: `model` (default
+    GROQ_MODEL), `key` (default GROQ_API_KEY), at most `max_tokens` written (reasoning
+    included), and with low_reasoning a gpt-oss model is told to reason briefly. Every call,
+    failed or not, goes in the usage log with its model, tokens and time."""
+    if config.AI_PROVIDER != "groq":
+        if name:
+            with feature(name):
+                return _ask_ollama(prompt)
+        return _ask_ollama(prompt)
+    model = model or config.GROQ_MODEL
+    body = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": prompt}]}
+    if max_tokens:
+        body["max_completion_tokens"] = int(max_tokens)
+    if low_reasoning and reasoning_model(model):
+        body["reasoning_effort"] = "low"
+    started = time.monotonic()
+    try:
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {key or config.GROQ_API_KEY}"}, json=body, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        choice = data["choices"][0]
+        content = choice["message"].get("content") or ""
+        if not content.strip():
+            raise ValueError(f"{model} gave no answer (finish reason: {choice.get('finish_reason')})")
+    except Exception as e:
+        _log(model, getattr(e, "usage", None) or {}, started, e, name)
+        raise
+    _log(model, data.get("usage") or {}, started, None, name)
+    return content
 
 
 def _ask_groq(prompt, model=None):
-    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {config.GROQ_API_KEY}"},
-        json={"model": model or config.GROQ_MODEL, "temperature": 0,
-              "response_format": {"type": "json_object"},
-              "messages": [{"role": "user", "content": prompt}]},
-        timeout=60)
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
+    return chat(prompt, model)
 
 
 def ask(prompt, groq_model=None):
@@ -221,7 +281,8 @@ def classify(text):
         return review("Mentions a failed delivery, but is not a delivery report from a mail "
                       "server; not acted on. Please read it.")
     try:
-        raw = ask_with_retry(PROMPT.format(text=text))
+        with feature("labels"):
+            raw = ask_with_retry(PROMPT.format(text=text))
         data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
         label = data.get("label", "needs_review")
         conf = float(data.get("confidence", 0))
