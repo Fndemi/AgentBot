@@ -29,6 +29,12 @@ DRAFT = {"subject": "Loan reminders by SMS for Acme SACCO",
                  "We set you up in 1 day and you get 50 test SMS.\n\nCall us on 0781 000 403."}
 
 
+@pytest.fixture(autouse=True)
+def no_websites(monkeypatch):
+    """Websites in drafts are read with the scraper: here none can be (tests never use the network)."""
+    monkeypatch.setattr(proposals.scraper, "fetch", lambda url: None)
+
+
 @pytest.fixture
 def outbox(app, monkeypatch):
     """Every proposal and CRM email sent, as (email, mailbox or None)."""

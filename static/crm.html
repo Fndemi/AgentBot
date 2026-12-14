@@ -1753,6 +1753,8 @@ $("f-prop").elements.to.addEventListener("change", propLookup);
 $("p-scenario").addEventListener("change", () => { propScenarioChanged(); propChecksLater(); });
 $("p-attach").addEventListener("change", () => { prop.touched.attach = true; });
 $("p-attach-proposal").addEventListener("change", () => { prop.touched.attachProposal = true; propChecksLater(); });
+// What reading their website came to, for the message under the button ("" if no website).
+const propSiteNote = d => d && d.website ? (d.website.read ? "Read their website." : "Note: " + d.website.note + ".") : "";
 // Drafting runs on the server in the background: POST /draft gives a job, which is asked about
 // every 2 seconds; each box is filled as soon as its part is ready, and a failure offers Retry.
 const sleep = ms => new Promise(res => setTimeout(res, ms));
@@ -1779,15 +1781,16 @@ async function propDraft(part, retrying) {
   try {
     let job = await api("/api/crm/proposals/draft", { method: "POST", body: { ...form, part } });
     while (job.status === "running") {
-      msg.textContent = job.step;
+      msg.textContent = [job.step, propSiteNote(job.result)].filter(Boolean).join(" ");
       if (job.result) propFill(job.result);
       await sleep(2000);
       job = await api("/api/crm/proposals/draft/" + job.job);
     }
     if (job.result) propFill(job.result);
-    if (job.status === "failed") throw new Error(job.error);
+    if (job.status === "failed") throw new Error([job.error, propSiteNote(job.result)].filter(Boolean).join(" "));
     msg.className = "note-ok";
-    msg.textContent = (job.result.notice ? job.result.notice + " " : "") + "Drafted. Read it through and change anything before you send it.";
+    msg.textContent = [job.result.notice, "Drafted. Read it through and change anything before you send it.",
+                       propSiteNote(job.result)].filter(Boolean).join(" ");
   } catch (e) {
     msg.className = "note-err"; msg.textContent = e.message + " ";
     const retry = document.createElement("button");

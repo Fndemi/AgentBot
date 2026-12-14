@@ -51,9 +51,21 @@ sacco:
     - member account updates
     - AGM and meeting notices
     - OTP codes for mobile or online banking
+insurance:
+  label: Insurance company or broker
+  match: [insurance, insurer, insurers, assurance, bancassurance, underwriter, underwriters, insurance broker, insurance agency]
+  audience: policyholders
+  focus: policy renewals, premium payments and claims updates
+  uses:
+    - policy renewal reminders
+    - premium payment confirmations
+    - claim status updates
+    - policy documents ready
+    - customer notices
+  avoid: Never mention medical details, a diagnosis or treatment, in the uses or the example message.
 fintech:
   label: Fintech or digital lender
-  match: [fintech, digital_lender, payment_provider, insurtech, insurance, lender, loan app, wallet, payments]
+  match: [fintech, digital_lender, payment_provider, insurtech, lender, loan app, wallet, payments]
   audience: customers
   focus: OTPs, transaction alerts and customer notifications
   uses:
