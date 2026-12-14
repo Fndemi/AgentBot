@@ -146,7 +146,7 @@ CLICHES = ("I hope this email finds you well", "I hope you're doing well", "fast
            "leverage", "cutting-edge", "seamless", "embark", "journey", "game-changer", "game changer",
            "transform your", "unmatched", "unparalleled", "guarantee", "best-in-class", "world-class",
            "state-of-the-art", "innovative", "transformative", "robust", "comprehensive", "synergy",
-           "instant", "real-time")
+           "instant", "real-time", "quickly")
 CLICHE_RE = re.compile(r"\b(" + "|".join(re.escape(w).replace("'", "['’]") for w in CLICHES) + r")", re.I)
 # Criticising the provider they have
 KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliable) than (your|their) (current )?provider|"
@@ -156,8 +156,17 @@ KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliabl
 INTRO = re.compile(r"\bTalkSasa( Communications)?( Ltd)?,? (is|are) an?\b|\ban? (Kenyan|Nairobi-based) bulk SMS provider\b|"
                    r"\b(writing|reaching out) (to you )?from TalkSasa\b", re.I)
 # "I see Acme runs / uses / serves ...": our research read back to them
-PARROT = re.compile(r"\bI (see|noticed) (that )?\S+( \S+){0,4} (runs|serves|uses|has|relies|chases|talks)\b", re.I)
-NEXT_STEP = re.compile(r"\b(call|meet|meeting|chat|number to reach|phone number|best number)\b", re.I)
+PARROT = re.compile(r"\bI (see|noticed|understand) (that )?\S+( \S+){0,4} (runs|serves|uses|has|relies|chases|talks|keeps)\b", re.I)
+NEXT_STEP = re.compile(r"\b(call|meet|meeting|chat|number to reach|phone number|best number|keep in touch|stay in touch|"
+                       r"had a chance)\b", re.I)
+# Saying when something happened, which the AI can't know
+WHEN = re.compile(r"\b(last|this|next) (week|month)\b|\bearlier this\b|\byesterday\b|\ba (few|couple of) (days|weeks) ago\b", re.I)
+# Their provider, not ours: "you already have a bulk SMS provider", "your current provider"
+THEIR_PROVIDER = re.compile(r"\b(your|current|existing|another|other|already have an?|already use an?|already work with an?)"
+                            r"(\s+[\w-]+){0,4}\s+(provider|supplier)s?\b", re.I)
+GREETING = re.compile(r"^(hello|hi|dear|good (morning|afternoon))\b", re.I)
+SIGN_OFF = re.compile(r"^(kind regards|best regards|warm regards|regards|best wishes|best|many thanks|thanks|thank you|"
+                      r"sincerely|yours sincerely|yours faithfully),?$", re.I)
 
 
 ODD_CHARS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00a0": " ",
@@ -273,14 +282,6 @@ def first_name(form):
     return contact.split(" ")[0] if contact else ""
 
 
-def next_step(slots, unlikely):
-    """The one next step every email ends with."""
-    if unlikely:
-        return "What's the best number to reach you on? I'll keep the call short."
-    return (f"Would you have time for a short call on {slots[0]} or {slots[1]}? "
-            "If neither suits you, just tell me a day that suits you better.")
-
-
 def _service_lines(f, chosen, audience, kind):
     services = _fact(f, "services")
     portal = services[0]
@@ -373,13 +374,34 @@ def _uses_in(document):
     return re.findall(r"^- \*\*([^*]+)\*\*:", document or "", re.M)[:4]
 
 
-def compose_email(form, middle, slots, unlikely):
-    """The email: greeting, the AI's middle part, the next step, the sign-off (the signature is added when it's sent)."""
+def greeting(form):
     first = first_name(form)
-    middle = OPENERS.sub("", (middle or "").replace("\r\n", "\n")).strip()
-    middle = re.sub(r"\n{3,}", "\n\n", middle)
-    return "\n".join([f"Hello {first}," if first else "Hello,", "", middle, "",
-                      next_step(slots, unlikely), "", "Kind regards,"])
+    return f"Hello {first}," if first else "Hello,"
+
+
+def finish_email(form, text):
+    """The AI's whole email made safe to send: no "I hope ..." opener, "proposal" rather than
+    "proposal PDF", a greeting at the top and "Kind regards," at the end with nothing after it
+    (the sender's signature is added when it goes out)."""
+    text = _clean_text(text or "", 4000)
+    text = OPENERS.sub("", text)
+    text = re.sub(r"\b(proposal) PDF\b|\bPDF (proposal)\b", lambda m: m.group(1) or m.group(2), text, flags=re.I)
+    # a greeting or sign-off run into the text: "Hello Mary, I'm ..." / "... time? Kind regards,"
+    text = re.sub(r"^((?:hello|hi|dear)\b[^,\n]{0,40},)[ \t]+(?=\S)", r"\1\n\n", text, flags=re.I)
+    text = re.sub(r"([.?!])[ \t]+((?:kind|best|warm) regards,?)[ \t]*$", r"\1\n\n\2", text, flags=re.I | re.M)
+    lines = [l.rstrip() for l in text.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines or not GREETING.match(lines[0]):
+        lines = [greeting(form), ""] + lines
+    elif len(lines) > 1 and lines[1].strip():
+        lines.insert(1, "")   # a blank line after the greeting
+    for i in range(1, len(lines)):   # everything from the first sign-off on goes (a second one, a name)
+        if SIGN_OFF.match(lines[i].strip()):
+            lines = lines[:i]
+            break
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines).strip())
+    return text + "\n\nKind regards,"
 
 
 def subject_for(sc, company, original=None):
@@ -438,8 +460,8 @@ Return ONLY JSON: {{"understanding": ["...", "..."], "uses": [{{"title": "...", 
 
 
 EMAIL_PROMPT = """You write the email that goes with a bulk SMS proposal from {sender} at TalkSasa to {to_whom}.
-It must read as if a real salesperson took a few minutes to write it: plain, warm, professional,
-short sentences, nothing that sounds like marketing copy.
+Write it as one person's note, the way a thoughtful salesperson writes: warm, plain and professional.
+Every sentence follows on from the one before; nothing reads like a block pasted in.
 
 THE ORGANISATION:
 {about}
@@ -447,28 +469,45 @@ THE ORGANISATION:
 WHERE WE ARE WITH THEM: {label}
 {guidance}
 What's happened so far wins over this where the two disagree (for example, if it says they agreed
-to receive a proposal, this is sharing a proposal, not a cold introduction).
-{intro}
-SMS uses that fit them (mention one or two at most, in your own words): {uses}
+to receive a proposal, this is sharing a proposal, not a cold introduction). You may refer to it
+naturally, e.g. "Thank you for letting me know you already have a provider".
+
+ABOUT US: {intro}
+SMS uses that fit them (name one to three, in your own words): {uses}
 {attachment}
 
-An example of the kind of email meant (its tone and length, not words to copy):
+HOW TO CLOSE: {closing}
+
+An example of the kind of email meant (its voice, shape and length; write your own, about them):
 \"\"\"{example}\"\"\"
 
 Rules:
-- Write ONLY the middle of the email: no greeting, no "Kind regards", no signature, and don't ask for
-  a call or a meeting (we add the greeting and one next step ourselves).
-- 45 to 100 words, in 2 or 3 short paragraphs.
+- Write the whole email: start with "{greeting}" on its own line and end with the next step, then
+  "Kind regards," on its own line. Nothing after it: the signature is added for you.
+- 70 to 130 words, in 3 short paragraphs between the greeting and the sign-off.
 - Never open with "I hope you're doing well", "I hope this email finds you well" or anything like it.
-  Start with the point.
 - No hype: not "thrilled", "excited", "delighted", "revolutionise", "unlock", "leverage", "seamless",
-  "cutting-edge", "innovative", "transformative", "robust", "comprehensive", "instantly". No exclamation marks.
-- No prices, figures, client names, discounts or claims about speed, uptime or being better than anyone.
+  "cutting-edge", "innovative", "transformative", "robust", "comprehensive", "instant". No exclamation marks.
+- No figures or client names and no prices, though you may say our pricing is negotiable. No claims
+  about speed, uptime or being better than anyone.
 - Never criticise their current SMS provider or suggest it isn't working.
-- Don't repeat our notes back to them or describe how they work today: that is our own research.
-  At most one short, natural remark about what they do.
+- Don't read our research notes back to them: at most one short, natural remark about what they do.
 - Never invent anything about them, or about a conversation, that isn't written above, and don't
   say when anything happened (no "earlier this week", "last month").
+- Call it "the attached proposal" or "our proposal"; never "PDF".
+Return ONLY JSON: {{"body": "..."}}"""
+
+
+EDIT_PROMPT = """Edit this email so it reads as one person's note: join choppy sentences, remove anything that
+sounds pasted in or robotic, keep every fact and the next step, don't add anything new.
+Keep the greeting line, the "Kind regards," sign-off and these times exactly as written: {times}.
+Keep it between 70 and 130 words, in about 3 short paragraphs, with no sentence longer than about
+30 words: joining choppy sentences must not make one long one. Call the attachment "the attached
+proposal" or "our proposal", never "PDF".{problems}
+
+THE EMAIL:
+\"\"\"{email}\"\"\"
+
 Return ONLY JSON: {{"body": "..."}}"""
 
 
@@ -512,37 +551,52 @@ def proposal_parts(form, industry):
             "meeting_unlikely": bool(data.get("meeting_unlikely")) or bool(UNLIKELY_MEETING.search(notes))}
 
 
-def email_middle(form, industry, sc, uses, sender_name, attach, original=None, problems=()):
-    """The middle of the email, as the AI writes it for this scenario. With problems (what the
-    checks found in its last try), it is asked to write it again without them."""
+def _fill_slots(text, slots):
+    return str(text or "").replace("{slot1}", slots[0]).replace("{slot2}", slots[1])
+
+
+def write_email(form, industry, sc, uses, sender_name, attach, slots, unlikely, original=None):
+    """The whole email (greeting to sign-off) as the AI first writes it for this scenario."""
     f = facts()
     guide = industries()[industry]
     contact = _clean_line(getattr(form, "contact_name", ""), 100)
     if sc.get("knows_us"):
-        intro = "They already know TalkSasa: don't introduce us or describe the company.\n"
+        intro = "They already know TalkSasa: don't introduce us or describe the company."
     else:
-        intro = ("Introduce TalkSasa in one sentence, keeping the meaning of: "
-                 f"\"{_sentence(_fact(f, 'introduction'))}\" Never more than that one sentence about us.\n")
+        intro = ("They don't know us yet. Say who we are once, in your own words, joined naturally to the "
+                 "sentence before it (for example \"I'm writing from TalkSasa, a Kenyan bulk SMS provider, "
+                 "because ...\"), never as a stand-alone company description. What we are, for you to put in "
+                 f"your own words: {_sentence(_fact(f, 'introduction'))}")
     if sc["key"] == "followup":
-        when = (original or {}).get("sent_on") or "earlier"
-        attachment = (f"This goes as a reply under our proposal email of {when} (subject: \"{(original or {}).get('subject', '')}\"). "
+        attachment = (f"This goes as a reply under our earlier proposal email (subject: \"{(original or {}).get('subject', '')}\"). "
                       + ("The proposal is attached again for convenience." if attach else "The proposal is NOT attached again."))
     elif attach:
-        attachment = "The proposal is attached as a PDF: refer to it naturally (\"I've attached ...\")."
+        attachment = "Our proposal is attached: refer to it naturally (\"the attached proposal\")."
     else:
         attachment = "Nothing is attached to this email."
+    closing = _fill_slots(sc.get("closing") or "Ask for a short call on {slot1} or {slot2}.", slots)
+    if unlikely:
+        closing += (" But our notes say a call at a set time is unlikely, so instead of offering times, ask "
+                    "for the best number to reach them and say you'll keep it short.")
     prompt = EMAIL_PROMPT.format(
         sender=sender_name or "our salesperson",
         to_whom=f"{contact} at {_clean_line(form.company, 200)}" if contact else f"someone at {_clean_line(form.company, 200)}",
         about=_about(form, guide), label=sc.get("label"), guidance=str(sc.get("guidance") or "").strip(), intro=intro,
-        uses="; ".join(uses or guide.get("uses") or []), attachment=attachment, example=str(sc.get("example") or "").strip())
-    if problems:
-        prompt += ("\n\nYour last try had these problems; write it again without them:\n"
-                   + "\n".join(f"- {p}" for p in problems))
-    middle = _clean_text(str(_ask_json(prompt).get("body") or ""), 2000)
-    if len(middle.split()) < 15:
+        uses="; ".join(uses or guide.get("uses") or []), attachment=attachment, closing=closing,
+        example=_fill_slots(str(sc.get("example") or "").strip(), slots), greeting=greeting(form))
+    body = finish_email(form, str(_ask_json(prompt).get("body") or ""))
+    if len(body.split()) < 25:
         raise ValueError("the AI's email was empty or too short")
-    return middle
+    return body
+
+
+def edit_email(form, body, slots, unlikely, problems=()):
+    """One more pass by the AI over a drafted email, to make it read as one person's note."""
+    times = "none (it asks for their number)" if unlikely else f"{slots[0]}, {slots[1]}"
+    extra = ("\nAlso fix these problems the checks found. Fixing them comes first, even if it means dropping or "
+             "rewording a phrase:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
+    prompt = EDIT_PROMPT.format(times=times, problems=extra, email=body)
+    return finish_email(form, str(_ask_json(prompt).get("body") or ""))
 
 
 def _clean_text(text, limit):
@@ -558,8 +612,8 @@ def check_email(subject, body, sc, attach=False):
     out = []
     text = f"{subject}\n{body}"
     words = len(re.findall(r"[A-Za-z0-9'’]+", body))
-    if not 60 <= words <= 170:
-        out.append(f"The email is {words} words long: about 80 to 150 reads best.")
+    if not 70 <= words <= 130:
+        out.append(f"The email is {words} words long: about 70 to 130 reads best.")
     cliches = sorted({m.group(0).lower() for m in CLICHE_RE.finditer(text)})
     if cliches or OPENERS.search(body):
         out.append("Reads like marketing copy: " + ", ".join(f'"{c}"' for c in cliches or ["I hope ..."]) + ".")
@@ -574,18 +628,72 @@ def check_email(subject, body, sc, attach=False):
         out.append("End with one next step: a short call at two times, or the best number to reach them.")
     if attach and sc["key"] != "followup" and not re.search(r"\b(attach|attached|enclosed|proposal)\b", body, re.I):
         out.append("The proposal is attached, but the email doesn't say so.")
+    longest = max((len(re.findall(r"[A-Za-z0-9'’]+", x)) for x in re.split(r"(?<=[.?!;])\s+", body)), default=0)
+    if longest > 40:
+        out.append(f"One sentence runs to {longest} words: break it up.")
+    middle = [p for p in paragraphs if not GREETING.match(p.strip())]
+    if len(middle) < 2 and words >= 40:
+        out.append("Split it into about 3 short paragraphs.")
+    if re.search(r"\bPDF\b", body, re.I):
+        out.append('Say "the attached proposal", not "PDF".')
     return out
 
 
-def email_problems(subject, body, sc, attach, known):
-    """What the checks find in a drafted email, put for the AI to fix: the wording checks, and
-    any figure in it (the email has none: prices and numbers are for the proposal)."""
-    out = [w for w in check_email(subject, body, sc, attach) if "next step" not in w]
+def _sentence_from(text, i):
+    end = text.find(".", i)
+    return text[i:] if end < 0 else text[i:end]
+
+
+def notes_echoed(body, notes):
+    """Runs of three words from our research notes that the email repeats, e.g. "and printed
+    circulars". The notes' first sentence (what kind of organisation they are) may be said back;
+    the rest (how they work today) is our research."""
+    first_end = re.search(r"[.!?](\s|$)", notes or "")
+    notes = notes[first_end.end():] if first_end else ""
+    def words(text):
+        return re.findall(r"[a-z0-9']+", _plain(text).lower().replace("’", "'"))
+    said = " " + " ".join(words(body)) + " "
+    n = words(notes)
+    out = []
+    for i in range(len(n) - 2):
+        run = n[i:i + 3]
+        if sum(len(w) > 3 for w in run) >= 2 and f" {' '.join(run)} " in said and " ".join(run) not in " ".join(out):
+            out.append(" ".join(run))
+    return out
+
+
+def email_problems(subject, body, sc, attach, known, slots=None, unlikely=False, notes="", company=""):
+    """What the checks find in a drafted email, put for the AI to fix: the wording checks, any
+    figure in it (the email has none: prices and numbers are for the proposal), our standard
+    description pasted in, and call times other than the ones offered."""
+    out = check_email(subject, body, sc, attach)
     figures = unknown_numbers(body, known)
     if figures:
         out.append("It has figures (" + ", ".join(figures) + "). Leave every figure out of the email.")
-    if PARROT.search(body):
-        out.append("It repeats our research notes back to them. Make one short remark about what they do at most.")
+    company_words = set(re.findall(r"[a-z0-9']+", (company or "").lower()))
+    echoed = [r for r in notes_echoed(body, notes) if not set(r.split()) & company_words]
+    # "I understand you use another provider" is acknowledging what they told us, not our research
+    parroted = [m.group(0) for m in PARROT.finditer(body) if "provider" not in _sentence_from(body, m.start()).lower()]
+    if parroted or echoed:
+        out.append("It repeats our research notes back to them"
+                   + (" (" + "; ".join(f'"{r}"' for r in echoed[:3]) + ")" if echoed else "")
+                   + ". Make one short remark about what they do at most, in your own words.")
+    when = WHEN.search(body)
+    if when:
+        out.append(f'Don\'t say when anything happened ("{when.group(0)}"): it may not be right.')
+    if "provider" in sc["key"] and not THEIR_PROVIDER.search(body):
+        out.append("Acknowledge the SMS provider they already have, e.g. \"Thank you for letting me know you already "
+                   "have a provider\".")
+    if sc["key"] == "followup" and not attach and re.search(r"\battach", body, re.I):
+        out.append('The proposal isn\'t attached to this follow-up: say "the proposal I sent", not "attached".')
+    try:
+        standard = _sentence(_fact(facts(), "introduction"))[:-1].lower()
+    except ValueError:
+        standard = ""
+    if standard and standard[:60] in re.sub(r"\s+", " ", body.lower()):
+        out.append("It pastes in our standard company description. Say who we are in your own words, joined to the sentence before.")
+    if slots and not unlikely and not all(t in body for t in slots):
+        out.append(f"Offer the call times exactly as given: {slots[0]} or {slots[1]}.")
     return out
 
 
@@ -616,15 +724,29 @@ def draft(form, user=None, part="both", lead_industry="", original=None):
         sender = (user or {}).get("name", "").split(" ")[0]
         subject = subject_for(sc, company, original)
         known = known_numbers(slots, [subject])
-        body = compose_email(form, email_middle(form, industry, sc, uses, sender, bool(sc.get("attach")), original),
-                             slots, unlikely)
-        problems = email_problems(subject, body, sc, bool(sc.get("attach")), known)
-        if problems:   # checked, as a person would: one more try, and the better of the two is kept
-            again = compose_email(form, email_middle(form, industry, sc, uses, sender, bool(sc.get("attach")),
-                                                     original, problems), slots, unlikely)
-            if len(email_problems(subject, again, sc, bool(sc.get("attach")), known)) < len(problems):
-                body = again
-        out["subject"], out["body"] = subject, body
+        attach = bool(sc.get("attach"))
+
+        def problems_in(text):
+            return email_problems(subject, text, sc, attach, known, slots, unlikely, form.notes or "", company)
+
+        first = write_email(form, industry, sc, uses, sender, attach, slots, unlikely, original)
+        body = first
+        try:   # one editing pass, so it reads as one person's note; kept unless it made things worse
+            edited = edit_email(form, first, slots, unlikely)
+            if len(problems_in(edited)) <= len(problems_in(first)):
+                body = edited
+        except Exception:
+            pass
+        problems = problems_in(body)
+        if problems:   # then the checks: one more pass to fix what they found, the better one kept
+            try:
+                again = edit_email(form, body, slots, unlikely, problems)
+                if len(problems_in(again)) < len(problems):
+                    body = again
+            except Exception:
+                pass
+        out["subject"], out["body"], out["first_draft"] = subject, body, first
+        out["problems"] = problems_in(body)   # what's still left, for the sender to see
     return out
 
 
@@ -1007,8 +1129,8 @@ def make_draft(form: DraftIn, user=Depends(crm.current_user)):
         out["original"] = {"subject": original["subject"], "sent_on": original["sent_on"]}
     if "body" in out:
         out["unknown_numbers"] = unknown_numbers(out["subject"] + "\n" + out["body"], known)
-        out["warnings"] = warnings_for(out["subject"], out["body"], known) + check_email(
-            out["subject"], out["body"], sc, out["attach"])
+        out["warnings"] = warnings_for(out["subject"], out["body"], known) + [
+            p for p in out.pop("problems", []) if not p.startswith("It has figures")]
     if "document" in out:
         out["document_warnings"] = warnings_for("", out["document"], known) + check_document(out["document"])
     out["known_numbers"] = sorted(known)
@@ -1030,7 +1152,9 @@ def check_texts(body: CheckIn, user=Depends(crm.current_user)):
     except ValueError:
         raise HTTPException(400, "Pick where you are with them (the scenario).")
     attach = bool(sc.get("attach")) if body.attach_proposal is None else body.attach_proposal
-    email = check_email(body.subject or "", body.body or "", sc, attach) if (body.body or "").strip() else []
+    email = [p for p in email_problems(body.subject or "", body.body or "", sc, attach, set(), notes=body.notes or "",
+                                       company=body.company or "")
+             if not p.startswith("It has figures")] if (body.body or "").strip() else []
     return {"email": email, "document": check_document((body.document or "")[:30000])}
 
 

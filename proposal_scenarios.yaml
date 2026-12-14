@@ -3,34 +3,49 @@
 # "What's happened so far" wins over these when the two disagree.
 #
 #   label:     what the Scenario list shows
-#   knows_us:  true when they already know who TalkSasa is: the email then doesn't introduce us
+#   knows_us:  true when they already know who TalkSasa is: the email then doesn't introduce us.
+#              When false, the AI says who we are once, in its own words, joined to the sentence
+#              before (never the standard company description pasted in).
 #   subject:   the email's subject ({company} is the company's name). The follow-up's subject is
 #              "Re: " and the earlier proposal's, so it stays in the same thread.
-#   attach:    whether the proposal PDF is attached by default (the sender can change it)
+#   attach:    whether the proposal is attached by default (the sender can change it)
 #   guidance:  what the email must do
-#   example:   the kind of email meant: the tone and length, not words to copy
+#   closing:   how the email ends: the one next step. {slot1} and {slot2} are the two call times
+#              offered. (When the notes say a call at a set time is unlikely, the AI asks for the
+#              best number to reach them instead.)
+#   example:   a whole email of the kind meant, greeting to sign-off: its voice, shape and length,
+#              not words to copy. {slot1} and {slot2} are filled in with the real times.
 #
-# Every email starts "Hello <first name>," and ends with one clear next step (a short call at two
-# times, or the best number to reach them), then "Kind regards,": those are added by the code,
-# so they are not in the examples. No email says "I hope you're doing well" or "I hope this email
-# finds you well".
+# The AI writes the whole email, then edits it once so it reads as one person's note, and then
+# the checks run (proposals.py). No email says "I hope you're doing well" or "I hope this email
+# finds you well", and none calls the attachment a "PDF": it is "the attached proposal".
 new_prospect:
   label: New prospect / first contact
   knows_us: false
   subject: Bulk SMS proposal for {company}
   attach: true
   guidance: |
-    We haven't spoken to them. Introduce TalkSasa in one sentence. Show you understand what
-    they do, name one or two SMS uses that fit them, and say the proposal is attached. Don't
+    We haven't spoken to them. Say who we are once, as part of why you're writing. Show you
+    understand what kind of organisation they are and who they serve, but not how they
+    communicate today (the channels and tools in our notes are our research, not something to
+    mention). Name one or two SMS uses that fit them and mention the attached proposal. Don't
     assume they have a communication problem.
+  closing: |
+    Ask directly for a short call on {slot1} or {slot2}, and say they can suggest another day.
   example: |
-    I'm writing from TalkSasa Communications, a Kenyan bulk SMS provider helping businesses
-    communicate with their customers through SMS.
+    Hello Mary,
 
-    Having looked at Umoja SACCO, I think SMS could be useful for your member communication,
-    particularly loan repayment reminders and deposit confirmations.
+    I'm writing from TalkSasa, a Kenyan bulk SMS provider, because I think SMS could be useful for
+    the way Mwangaza Hills Academy keeps parents informed.
 
-    I've attached a short proposal that sets out how it would work and what it costs.
+    For a school, that usually means fee reminders, payment confirmations and notices about
+    meetings or closing dates, sent straight to parents' phones. The attached proposal sets out how
+    it would work for you and what it costs, and our pricing is negotiable.
+
+    Would you have time for a short call on {slot1} or {slot2}? If neither suits you, just tell me
+    a day that works better.
+
+    Kind regards,
 spoken:
   label: We've spoken to them
   knows_us: true
@@ -40,30 +55,52 @@ spoken:
     We have already spoken to someone there and they know who TalkSasa is. Refer to the
     conversation, share the proposal as discussed and say in a sentence what it covers. Don't
     introduce TalkSasa again.
+  closing: |
+    Ask directly for a short call on {slot1} or {slot2} to go through any questions, or another day
+    that suits them.
   example: |
-    Thank you for your time on the phone earlier.
+    Hello Mary,
 
-    As discussed, I'm sharing our bulk SMS proposal for your review. It covers how SMS could work
-    for your fee reminders and parent notices, how we'd set it up, and our pricing.
+    Thank you for your time on the phone. As promised, I'm sharing our proposal so you have
+    everything we discussed in one place.
+
+    It covers how fee reminders and parent notices would work by SMS, what setting up involves, and
+    our pricing, which is negotiable. If anything in it doesn't match what you had in mind, I'm
+    happy to adjust it.
+
+    Would a short call on {slot1} or {slot2} suit you to go through any questions? If not, just
+    tell me a day that works better.
+
+    Kind regards,
 has_provider:
   label: Already has an SMS provider
   knows_us: false
   subject: TalkSasa bulk SMS services - proposal for consideration
   attach: true
   guidance: |
-    They told us they already have a bulk SMS provider. Acknowledge it respectfully and never
-    criticise it or suggest it isn't working. Offer TalkSasa as an alternative to consider, for
-    comparing services and prices or for future needs. Don't push them to switch. Name only the
-    one or two services that matter to them.
+    They told us they already have a bulk SMS provider. Acknowledge it respectfully, for example
+    by thanking them for letting you know, and never criticise it or suggest it isn't working.
+    Offer TalkSasa as an alternative to consider: for comparing services and prices, for future
+    needs, or as a second route for their messages. Don't push them to switch. Name only the one
+    to three uses that matter to them.
+  closing: |
+    Ask softly, in this spirit: "If you're open to it, I'd be glad to take you through it on a
+    short call. Would {slot1} or {slot2} work?", or offer to keep in touch. Never press.
   example: |
-    Thank you for getting back to us.
+    Hello Kelvin,
 
-    I understand you already have a bulk SMS provider in place. I'd still like to introduce
-    TalkSasa Communications as an alternative you could consider. We send customer
-    notifications, OTPs and payment reminders for businesses, with API integration and delivery
-    reports.
+    Thank you for letting me know you already have a bulk SMS provider in place. I'd still like to
+    share our proposal, in case it's useful the next time you review your options or want a second
+    route for your messages.
 
-    I've attached our proposal, in case it's useful when you next review your options.
+    At TalkSasa, we help businesses send loan disbursement alerts, repayment reminders and balance
+    updates through a simple API with delivery reports. The attached proposal covers how it would
+    work and our pricing, which is negotiable.
+
+    If you're open to it, I'd be glad to take you through it on a short call. Would {slot1} or
+    {slot2} work? If not, I'm happy to fit around your schedule.
+
+    Kind regards,
 has_provider_spoken:
   label: Has a provider, and we've spoken
   knows_us: true
@@ -74,25 +111,47 @@ has_provider_spoken:
     proposal. Refer to the conversation, mention their current provider briefly without making
     it the focus, share the proposal and offer TalkSasa as an alternative to consider. Don't
     introduce TalkSasa again and don't criticise their provider.
+  closing: |
+    Ask softly, in this spirit: "If you're open to it, I'd be glad to take you through it on a
+    short call. Would {slot1} or {slot2} work?", or offer to keep in touch. Never press.
   example: |
-    Thank you for taking the time to speak with me.
+    Hello Grace,
 
-    As discussed, I understand you already have an SMS provider. I'm sharing our proposal so you
-    have an overview of our services and pricing to compare. We'd appreciate being considered
-    should you look at other options.
+    Thank you for taking the time to speak with me. I know you're happy with your current SMS
+    provider, so I appreciate you agreeing to look at what we offer.
+
+    The attached proposal covers how deposit alerts and loan reminders would work with us, along
+    with our pricing, which is negotiable, so you have a fair comparison whenever you next review
+    your options.
+
+    If you're open to it, I'd be glad to take you through it on a short call. Would {slot1} or
+    {slot2} work? If not, I'm happy to keep in touch and pick this up whenever suits you.
+
+    Kind regards,
 requested:
   label: They asked for a proposal
   knows_us: true
   subject: TalkSasa bulk SMS proposal for {company}
   attach: true
   guidance: |
-    They asked us to send a proposal. Thank them for the request, say it's attached and what it
-    covers in a sentence, and invite questions. Don't introduce TalkSasa at length.
+    They asked us to send a proposal. Thank them for asking, say it's attached and what it covers
+    in a sentence or two, and invite questions. Don't introduce TalkSasa at length.
+  closing: |
+    Ask directly for a short call on {slot1} or {slot2} to go through it, or another day that suits them.
   example: |
-    Thank you for your interest in our bulk SMS services.
+    Hello Brian,
 
-    As requested, I've attached our proposal for Lightwave Networks. It covers subscriber
-    renewal reminders and payment confirmations, how we'd set you up, and our pricing.
+    Thank you for asking for our proposal. I've attached it, and it covers how renewal reminders and
+    payment confirmations could run from your billing system through our API, how we'd set you up,
+    and our pricing, which is negotiable.
+
+    Our team helps with the API integration at no cost, so you won't be doing that part alone. If
+    anything in the proposal needs more detail, I'm happy to add it.
+
+    Would you have time for a short call on {slot1} or {slot2} to go through it? If neither suits
+    you, just tell me a day that works better.
+
+    Kind regards,
 followup:
   label: Follow-up on a proposal we sent
   knows_us: true
@@ -100,11 +159,20 @@ followup:
   attach: false
   guidance: |
     We sent them a proposal earlier and haven't heard back. This goes as a reply in the same
-    thread, so don't repeat the proposal or introduce TalkSasa. Politely ask whether they've had
-    a chance to look at it and offer to clarify anything. Keep it short and never make them feel
-    pressured.
+    thread, so don't repeat the proposal or introduce TalkSasa. Keep it short and never make them
+    feel pressured.
+  closing: |
+    Ask whether they've had a chance to look at the proposal, offer to clarify or adjust anything,
+    and offer a short call on {slot1} or {slot2} to go through it, or another time that suits them.
   example: |
-    I wanted to follow up on the bulk SMS proposal I sent earlier and check whether you've had a
-    chance to look at it.
+    Hello Mary,
 
-    I'm happy to clarify anything in it, or adjust it to what you need.
+    I wanted to follow up on the proposal I sent and see whether you've had a chance to look at it.
+
+    If any part of it raised questions, or you'd like it adjusted to how the school works, I'm
+    happy to help. It's sometimes easier to talk it through than to read it all.
+
+    Would a short call on {slot1} or {slot2} work for you? If not, just let me know a time that
+    suits you better.
+
+    Kind regards,

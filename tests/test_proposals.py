@@ -96,7 +96,11 @@ def fake_writer(asked=None, parts=AI_PARTS, email=AI_EMAIL):
     def ask(prompt, groq_model=None):
         if asked is not None:
             asked.append((prompt, groq_model))
-        return json.dumps(parts if "You write only the parts about THEM" in prompt else email)
+        if "You write only the parts about THEM" in prompt:
+            return json.dumps(parts)
+        if prompt.startswith("Edit this email"):   # the editing pass hands the email back as it was
+            return json.dumps({"body": prompt.split('THE EMAIL:\n"""', 1)[1].rsplit('"""', 1)[0]})
+        return json.dumps(email)
     return ask
 
 
@@ -119,7 +123,7 @@ def test_draft_uses_the_writer_model_the_form_and_the_facts_alone(team, outbox, 
     email_prompt = next(p for p in prompts if "the email that goes with" in p)
     assert "Acme SACCO" in parts_prompt and "loan reminders" in parts_prompt and "members" in parts_prompt
     assert "KES" not in parts_prompt and "say nothing about TalkSasa" in parts_prompt   # it writes only the parts about them
-    assert "New prospect" in email_prompt and "Introduce TalkSasa in one sentence" in email_prompt
+    assert "New prospect" in email_prompt and "They don't know us yet" in email_prompt
     assert outbox == []                                      # drafting never sends
     assert db.find_lead_by_email("jane@acme.co.ke") is None  # nor records anything
 
