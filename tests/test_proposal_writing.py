@@ -52,12 +52,13 @@ USER = {"name": "Asha Wanjiku", "phone": "0700 111 222", "email": "asha@talksasa
 
 
 def full_email(slots=SLOTS, name="Mary"):
-    return (f"Hello {name},\n\nI'm writing from TalkSasa, a Kenyan bulk SMS provider, because I think SMS could help "
-            "Mwangaza Hills Academy keep parents up to date.\n\nFor a school, that usually means fee reminders and "
-            "notices about meetings or closing dates, sent straight to parents' phones. The attached proposal sets out "
-            "how it would work for you and what it costs, and our pricing is negotiable.\n\nWould you have time for a "
-            f"short call on {slots[0]} or {slots[1]}? If neither suits you, just tell me a day that works better.\n\n"
-            "Kind regards,")
+    return (f"Hello {name},\n\nI'm writing from TalkSasa, a Kenyan bulk SMS provider, about how Mwangaza Hills Academy "
+            "could use SMS to keep parents informed.\n\nFor a school, fee reminders and notices about meetings or "
+            "closing dates work well by SMS. Each one goes straight to a parent's phone, and delivery reports show which "
+            "messages arrived, so important notices are less likely to be missed.\n\nThe attached proposal sets out "
+            "how it would work for you, what setting up involves and the applicable pricing.\n\nWould you have time "
+            f"for a short call on {slots[0]} or {slots[1]}? If neither suits you, just tell me a day that works better."
+            "\n\nKind regards,")
 
 
 EMAIL = {"body": full_email()}
@@ -106,12 +107,20 @@ def test_the_guidance_files_have_every_industry_and_scenario_the_spec_names():
         assert "{slot1}" in example and "{slot2}" in example and "{slot1}" in sc["closing"], key
         words = len(re.findall(r"[A-Za-z0-9']+", example.replace("{slot1}", "Tuesday 15 Dec at 10am")
                                .replace("{slot2}", "Thursday 17 Dec at 2pm")))
-        assert 70 <= words <= 130, (key, words)
-    assert "Thank you for letting me know you already have a bulk SMS provider in place." in scs["has_provider"]["example"]
+        low, high = proposals.email_words(sc)
+        assert low <= words <= high, (key, words)
+        # the examples meet the email standard themselves
+        assert not re.search(r"\bnegotiab|\bI (think|believe)\b|\bdiscount", example, re.I), key
+        assert not proposals.WEAK.search(example) and not proposals.PROMISES.search(example), key
+        assert not proposals.ASSUMES.search(example) and not proposals.EMAIL_CLICHE_RE.search(example), key
+    assert (proposals.email_words(scs["new_prospect"]) == (100, 160)
+            and proposals.email_words(scs["followup"]) == (60, 120))   # a follow-up is shorter
+    assert "Should you ever need an alternative or additional SMS provider" in " ".join(scs["has_provider"]["example"].split())
     for key in ("has_provider", "has_provider_spoken"):
-        assert "If you're open to it" in scs[key]["closing"] and "keep in touch" in scs[key]["closing"]
-    for key in ("new_prospect", "requested"):
-        assert scs[key]["closing"].startswith("Ask directly")
+        assert "If it would be useful" in scs[key]["closing"] and "keep in touch" in scs[key]["closing"]
+    for key in ("new_prospect", "requested", "spoken"):
+        assert "brief call on {slot1} or {slot2}" in scs[key]["closing"]
+    assert "Would you be available for a brief call" in scs["new_prospect"]["closing"]
     assert "had a chance to look" in scs["followup"]["closing"]
     assert [k for k, v in scs.items() if not v["knows_us"]] == ["new_prospect", "has_provider"]
     assert scs["followup"]["attach"] is False and scs["followup"]["subject"].startswith("Re: ")
@@ -363,8 +372,8 @@ def test_the_email_checks():
                             "just tell me a day that works better.", ending)
         assert not any("next step" in w for w in proposals.check_email("s", text, sc["has_provider"], True)), ending
     # our standard description pasted in, and call times other than the ones offered
-    pasted = good.replace("I'm writing from TalkSasa, a Kenyan bulk SMS provider, because I think",
-                          proposals.facts()["introduction"] + ". I think")
+    pasted = good.replace("I'm writing from TalkSasa, a Kenyan bulk SMS provider, about how",
+                          proposals.facts()["introduction"] + ". This is about how")
     w = " ".join(proposals.email_problems("s", pasted, sc["new_prospect"], True, known, SLOTS))
     assert "standard company description" in w
     moved = good.replace(SLOTS[0], "Monday at 9am")
@@ -392,15 +401,18 @@ def test_each_scenario_tells_the_ai_what_the_email_is_for(monkeypatch, key):
     assert ("don't introduce us" in prompt) == bool(sc["knows_us"])
     assert ("They don't know us yet" in prompt) == (not sc["knows_us"])
     if not sc["knows_us"]:
-        assert "joined naturally to the sentence before it" in prompt and "your own words" in prompt
+        assert "joined naturally to the sentence it belongs to" in prompt and "your own words" in prompt
     assert ("Never criticise their current SMS provider" in prompt) == ("provider" in key)   # only where it applies
-    assert 'never "PDF"' in prompt and "Before you answer, edit your draft so it reads as one person's note" in prompt
-    assert "70 to 130 words, in 3 short paragraphs" in prompt and "pricing is negotiable" in prompt
+    assert 'never "PDF"' in prompt and "Then edit your draft so it reads as one person's note" in prompt
+    low, high = proposals.email_words(sc)
+    assert f"{low} to {high} words, in 3 or 4 short paragraphs" in prompt
+    assert "an experienced B2B salesperson" in prompt and "Could it be sent\nunchanged to 20 unrelated businesses" in prompt
+    assert "never bring up discounts, special offers, negotiating" in prompt and "negotiable" not in sc["example"]
     assert 'start with "Hello Mary,"' in prompt and '"Kind regards," on its own line' in prompt
     closing = prompt.split("HOW TO CLOSE:", 1)[1].split("An example", 1)[0]
     assert SLOTS[0] in closing and SLOTS[1] in closing and "{slot1}" not in prompt and "{slot2}" not in prompt
     if key in ("has_provider", "has_provider_spoken"):
-        assert "If you're open to it" in closing and "keep in touch" in closing
+        assert "If it would be useful" in closing and "keep in touch" in closing
     if key in ("new_prospect", "requested"):
         assert "Ask directly" in closing
     if key == "followup":
@@ -420,10 +432,10 @@ def test_when_a_call_is_unlikely_the_email_asks_for_their_number(monkeypatch):
 def test_redrafting_one_part_leaves_the_other_alone(team, monkeypatch, fixed_slots):
     asked = []
     monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
-    doc = "# Proposal\n## How SMS could help\n- **Loan reminders**: x\n- **AGM notices**: y"
+    doc = "# Proposal\n## How SMS could help\n- **Fee reminders**: x\n- **Closing dates**: y"
     d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "email", "document": doc}).json()
     assert "document" not in d and d["body"].startswith("Hello Mary,")
-    assert len(asked) == 1 and "Loan reminders; AGM notices" in asked[0]   # written and edited in one call
+    assert len(asked) == 1 and "Fee reminders; Closing dates" in asked[0]   # written and edited in one call
     d = team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "proposal"}).json()
     assert "body" not in d and d["document"].startswith("# Bulk SMS Proposal")
     assert team["asha"].post("/api/crm/proposals/draft?wait=true", json={**FORM, "part": "nonsense"}).status_code == 400
@@ -583,8 +595,20 @@ def test_small_problems_are_shown_not_sent_back_to_the_ai(monkeypatch, fixed_slo
 
 
 SERIOUS_CASES = {
-    "a made-up figure": ("because I think SMS could help Mwangaza Hills Academy",
-                         "because I think SMS could help Mwangaza Hills Academy's 600 pupils", "figures (600)"),
+    "a made-up figure": ("could use SMS to keep parents informed", "could use SMS to keep 600 parents informed",
+                         "figures (600)"),
+    "sounding unsure": ("about how Mwangaza Hills Academy could use SMS", "because I think SMS could help Mwangaza "
+                        "Hills Academy", '"i think"'),
+    "offering a discount": ("and the applicable pricing.", "and our pricing, which is negotiable, with a discount for "
+                            "early sign-up.", "Brings up negotiating"),
+    "promising results": ("so important notices are less likely to be missed", "which will increase your revenue",
+                          '"increase your revenue"'),
+    "an invented time": ("If neither suits you, just tell me a day that works better.",
+                         "Or Friday at 4pm if that is easier.", '"Friday"'),
+    "too generic": ("could use SMS to keep parents informed.\n\nFor a school, fee reminders and notices about meetings "
+                    "or closing dates work well by SMS. Each one goes straight to a parent's phone",
+                    "could use SMS.\n\nMessages like these work well by SMS. Each one goes straight to a customer's phone",
+                    "Too generic"),
     "no next step": (f"Would you have time for a short call on {SLOTS[0]} or {SLOTS[1]}? If neither suits you, just tell "
                      "me a day that works better.", "Thank you for reading it.", "End with one next step"),
 }
@@ -615,7 +639,7 @@ def test_criticising_their_provider_is_serious(monkeypatch, fixed_slots):
 
 
 def test_a_fix_pass_that_fails_or_fixes_nothing_keeps_the_first_draft(monkeypatch, fixed_slots):
-    bad = {"body": full_email().replace("help Mwangaza Hills Academy", "help Mwangaza Hills Academy's 600 pupils")}
+    bad = {"body": full_email().replace("keep parents informed", "keep 600 parents informed")}
 
     def broken(prompt):
         raise ValueError("no answer")
@@ -649,8 +673,9 @@ def test_a_follow_up_without_the_attachment_doesnt_say_attached():
 
 
 def test_one_long_paragraph_is_flagged():
-    one = full_email().replace("\n\nFor a school", " For a school").replace(".\n\nWould you", ". Would you")
-    assert any("3 short paragraphs" in w for w in proposals.check_email("s", one, proposals.scenario("new_prospect"), True))
+    one = full_email().replace("\n\nFor a school", " For a school").replace(".\n\nWould you", ". Would you") \
+                      .replace(".\n\nThe attached", ". The attached")
+    assert any("3 or 4 short paragraphs" in w for w in proposals.check_email("s", one, proposals.scenario("new_prospect"), True))
     assert not any("paragraphs" in w for w in proposals.check_email("s", full_email(), proposals.scenario("new_prospect"), True))
 
 
@@ -702,8 +727,8 @@ def test_made_up_timing_and_speed_claims_are_flagged():
 
 
 def test_a_run_on_sentence_is_flagged():
-    long = full_email().replace(". The attached proposal", ", and the attached proposal")
-    long = long.replace("phones, and", "phones, which our team would set up for you with care, and")
+    long = full_email().replace("phone, and delivery reports", "phone, which our team would set up for you with care "
+                                "and attention over the first few weeks of the new school term, and delivery reports")
     w = proposals.check_email("s", long, proposals.scenario("new_prospect"), True)
     assert any("break it up" in x for x in w)
     assert not any("break it up" in x for x in proposals.check_email("s", full_email(), proposals.scenario("new_prospect"), True))
@@ -950,7 +975,7 @@ def test_the_insurance_guidance_has_its_uses_and_keeps_off_medical_details(monke
     g = proposals.industries()["insurance"]
     assert g["label"] == "Insurance company or broker"
     assert g["uses"] == ["policy renewal reminders", "premium payment confirmations", "claim status updates",
-                         "policy documents ready", "customer notices"]
+                         "policy updates", "policy documents ready", "customer notices"]
     assert "medical" in g["avoid"].lower()
     assert proposals.industry_for("insurtech") == "fintech" and proposals.industry_for("digital lender") == "fintech"
     asked = []
@@ -1100,3 +1125,102 @@ def test_menus_blog_lists_dates_and_biographies_are_left_out_of_the_summary():
                                        "Madison Group")
     assert got == ("Madison Group is an insurer in Kenya. "
                    "Madison is licensed and regulated by the Capital Markets Authority as a fund manager.")
+
+
+# ---------------------------------------------------------------- the sales voice
+
+# What the old prompt actually wrote (dry run, 14 Dec 2026): each one has something the checks now catch.
+OLD_EMAILS = {
+    "I believe ... pricing is negotiable": (
+        "new_prospect", "Hello,\n\nI'm writing from TalkSasa because I believe bulk SMS can help Mayfair Insurance keep "
+        "policyholders informed, for example with renewal reminders, premium payment confirmations or claim status "
+        "updates; the attached proposal outlines how this would work for you and notes that our pricing is negotiable.\n\n"
+        f"Would you have time for a short call on {SLOTS[0]} or {SLOTS[1]}?\n\nKind regards,"),
+    "I think": (
+        "new_prospect", "Hello Grace,\n\nI'm writing from TalkSasa, a Kenyan bulk SMS provider, because I think SMS could "
+        "help Ufanisi SACCO keep members informed about savings and loan activities.\n\nFor a SACCO, that usually means "
+        "transaction alerts and loan reminders sent straight to members' phones. The attached proposal sets out how it "
+        f"would work for you.\n\nWould you have time for a short call on {SLOTS[0]} or {SLOTS[1]}?\n\nKind regards,"),
+    "which is negotiable": (
+        "has_provider", "Hello Kelvin,\n\nThank you for letting me know you already have a bulk SMS provider in place. "
+        "TalkSasa helps SACCOs send loan disbursement alerts and repayment reminders. The attached proposal outlines how "
+        "we could support those needs and our pricing, which is negotiable.\n\nIf you're open to it, would "
+        f"{SLOTS[0]} or {SLOTS[1]} work?\n\nKind regards,"),
+}
+
+
+@pytest.mark.parametrize("name", OLD_EMAILS)
+def test_what_the_old_prompt_wrote_is_now_caught_as_serious(name):
+    key, body = OLD_EMAILS[name]
+    problems = proposals.email_problems("s", body, proposals.scenario(key), True, proposals.known_numbers(SLOTS), SLOTS,
+                                        uses=["loan repayment reminders", "policy renewal reminders"])
+    assert proposals.serious(problems), problems
+    assert any(p.startswith(("Sounds unsure", "Brings up negotiating")) for p in problems), problems
+
+
+def test_negotiating_may_come_up_only_when_they_raised_price(monkeypatch, fixed_slots):
+    asked = []
+    monkeypatch.setattr(proposals.classifier, "chat", writer(parts(), EMAIL, asked))
+    proposals.draft(School, USER, "email")
+
+    class AskedPrice(School):
+        history = "Mary asked whether our rates come down for larger volumes."
+    proposals.draft(AskedPrice, USER, "email")
+    assert proposals.PRICING_RULE in asked[0] and proposals.PRICING_ASKED_RULE in asked[1]
+    talk = full_email().replace("and the applicable pricing.", "and the applicable pricing, which is negotiable for "
+                                                                 "larger volumes.")
+    sc, known = proposals.scenario("new_prospect"), proposals.known_numbers(SLOTS)
+    assert any(p.startswith("Brings up negotiating") for p in proposals.email_problems("s", talk, sc, True, known, SLOTS))
+    assert not any(p.startswith("Brings up negotiating") for p in proposals.email_problems(
+        "s", talk, sc, True, known, SLOTS, price_ok=True))
+    assert proposals.price_raised(AskedPrice) and not proposals.price_raised(School)
+
+
+def test_assuming_they_want_to_switch_or_resell_is_caught_unless_it_is_a_reseller_proposal():
+    sc, known = proposals.scenario("has_provider"), proposals.known_numbers(SLOTS)
+    for said in ("if you are unhappy with your provider", "when you switch to TalkSasa", "you could become our reseller",
+                 "if you're looking for a new SMS provider"):
+        text = full_email().replace("For a school,", f"Thank you for letting me know you already have a provider; {said}. "
+                                                     "For a school,")
+        assert any(p.startswith("Assumes what they want") for p in proposals.email_problems(
+            "s", text, sc, True, known, SLOTS)), said
+    resell = full_email().replace("For a school,", "You could become our reseller. For a school,")
+    assert not any(p.startswith("Assumes") for p in proposals.email_problems(
+        "s", resell, proposals.scenario("new_prospect"), True, known, SLOTS, reseller=True))
+
+
+def test_the_live_checks_hold_the_sender_to_the_same_standard(team):
+    doc = "# Proposal\n## How SMS could help\n- **Fee reminders**: x\n- **Closing dates**: y"
+    body = full_email().replace("about how Mwangaza Hills Academy could use SMS", "because I think SMS could help "
+                                "Mwangaza Hills Academy").replace("the applicable pricing", "our pricing, which is negotiable")
+    got = team["asha"].post("/api/crm/proposals/check", json={**FORM, "subject": "s", "body": body, "document": doc}).json()
+    assert any(w.startswith("Sounds unsure") for w in got["email"])
+    assert any(w.startswith("Brings up negotiating") for w in got["email"])
+    asked = team["asha"].post("/api/crm/proposals/check", json={**FORM, "subject": "s", "body": body, "document": doc,
+                                                                "history": "They asked about pricing."}).json()
+    assert not any(w.startswith("Brings up negotiating") for w in asked["email"])
+    hand = full_email().replace(SLOTS[0], "Friday at 4pm")   # a sender may type their own times
+    got = team["asha"].post("/api/crm/proposals/check", json={**FORM, "subject": "s", "body": hand}).json()
+    assert not any(w.startswith("Offers a time") for w in got["email"])
+
+
+def test_the_uses_that_name_the_organisation_are_what_make_an_email_specific():
+    assert proposals.use_words(["Fee reminders", "Policy renewal reminders", "Customer notifications"]) == \
+        {"fee", "policy", "renewal"}
+
+
+def test_speed_claims_are_taken_out_and_promised_outcomes_are_serious():
+    fast = full_email().replace("goes straight to a parent's phone", "reaches a parent's phone instantly") \
+                       .replace("so important notices", "with instant proof of delivery, so important notices")
+    done = proposals.finish_email(School, fast)
+    assert "instant" not in done.lower() and "reaches a parent's phone, and delivery reports" in done
+    assert "with proof of delivery, so important notices" in done
+    for claim in ("reducing follow-up calls and improving satisfaction", "which will boost member engagement",
+                  "and cut your costs", "reducing missed payments"):
+        text = full_email().replace("so important notices are less likely to be missed", claim)
+        problems = proposals.email_problems("s", text, proposals.scenario("new_prospect"), True,
+                                            proposals.known_numbers(SLOTS), SLOTS)
+        assert any(p.startswith("Promises a result") for p in problems), claim
+    fewer = full_email().replace("so important notices are less likely to be missed", "so fewer notices are missed")
+    assert not any(p.startswith("Promises") for p in proposals.email_problems(   # an outcome the brief allows
+        "s", fewer, proposals.scenario("new_prospect"), True, proposals.known_numbers(SLOTS), SLOTS))

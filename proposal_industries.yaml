@@ -14,8 +14,9 @@
 #   uses:     the examples
 #   avoid:    (optional) what a proposal for them must not do
 isp:
-  label: Internet service provider (ISP)
-  match: [isp, internet service, internet provider, fibre, fiber, broadband, wifi, wi-fi, hotspot]
+  label: Internet service provider (ISP) or telecoms company
+  match: [isp, internet service, internet provider, fibre, fiber, broadband, wifi, wi-fi, hotspot, telecom, telecoms,
+          telecommunications]
   audience: subscribers
   focus: subscriber communication and customer notifications
   uses:
@@ -23,7 +24,7 @@ isp:
     - payment confirmations
     - service interruption notices
     - planned maintenance announcements
-    - customer account notifications
+    - data bundle and account notifications
     - new packages and offers
 school:
   label: School or college
@@ -33,6 +34,8 @@ school:
   uses:
     - fee payment reminders and fee balance notices
     - payment confirmations
+    - parent announcements
+    - student-related updates
     - parent-teacher meeting notices
     - academic calendar updates, opening and closing dates
     - exam timetable notices
@@ -45,9 +48,10 @@ sacco:
   audience: members
   focus: timely member communication and transaction notifications
   uses:
-    - deposit and withdrawal notifications
-    - loan disbursement alerts
-    - loan repayment reminders and loan balance notices
+    - loan disbursement notifications
+    - loan repayment reminders
+    - account balance notifications
+    - transaction alerts for deposits and withdrawals
     - member account updates
     - AGM and meeting notices
     - OTP codes for mobile or online banking
@@ -60,6 +64,7 @@ insurance:
     - policy renewal reminders
     - premium payment confirmations
     - claim status updates
+    - policy updates
     - policy documents ready
     - customer notices
   avoid: Never mention medical details, a diagnosis or treatment, in the uses or the example message.
@@ -71,7 +76,7 @@ fintech:
   uses:
     - OTP and sign-in codes
     - transaction alerts and payment confirmations
-    - loan application updates and disbursement notices
+    - loan notifications: application updates and disbursements
     - repayment reminders
     - account activity notifications
   avoid: Make no claim about security or regulatory compliance.
@@ -105,8 +110,9 @@ healthcare:
   focus: appointment reminders and general patient communication
   uses:
     - appointment reminders and confirmations
-    - follow-up visit reminders
-    - payment notifications
+    - patient notifications
+    - payment confirmations
+    - follow-up reminders
     - general announcements and service updates
   avoid: No medical details in any example message, only times, places and reference numbers.
 hospitality:

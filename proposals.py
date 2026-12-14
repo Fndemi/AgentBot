@@ -144,7 +144,8 @@ MAX_RETRY_AFTER = 20         # the longest wait Groq's Retry-After is honoured f
 PROPOSAL_TOKENS = 2500       # the most a model may write (reasoning included) for the proposal's parts
 EMAIL_TOKENS = 800           # ... for an email, or the pass that fixes one
 # what the checks find that is worth one more AI call: a made-up figure, no next step, knocking their provider
-SERIOUS = ("It has figures", "End with one next step", "Don't criticise")
+SERIOUS = ("It has figures", "End with one next step", "Don't criticise", "Sounds unsure", "Brings up negotiating",
+           "Assumes what they want", "Promises a result", "Offers a time", "Too generic")
 
 # What no email or proposal from us says. "I hope ..." openers are taken out of a draft; the
 # rest are flagged for the sender.
@@ -157,6 +158,9 @@ CLICHES = ("I hope this email finds you well", "I hope you're doing well", "fast
            "state-of-the-art", "innovative", "transformative", "robust", "comprehensive", "synergy",
            "instant", "real-time", "quickly", "within seconds")
 CLICHE_RE = re.compile(r"\b(" + "|".join(re.escape(w).replace("'", "['’]") for w in CLICHES) + r")", re.I)
+# ... and, in an email (the proposal keeps the facts file's own words), these overused ones
+EMAIL_CLICHE_RE = re.compile(r"\b(" + "|".join(re.escape(w).replace("'", "['’]") for w in
+                                              CLICHES + ("reliable", "reliably", "tailored", "tailor-made")) + r")", re.I)
 # Criticising the provider they have
 KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliable) than (your|their) (current )?provider|"
                     r"unlike your (current )?provider|problems? with your (current )?provider|"
@@ -165,7 +169,41 @@ KNOCKS = re.compile(r"not meeting your expectations|(better|cheaper|more reliabl
 INTRO = re.compile(r"\bTalkSasa( Communications)?( Ltd)?,? (is|are) an?\b|\ban? (Kenyan|Nairobi-based) bulk SMS provider\b|"
                    r"\b(writing|reaching out) (to you )?from TalkSasa\b", re.I)
 # "I see Acme runs / uses / serves ...": our research read back to them
-PARROT = re.compile(r"\bI (see|noticed|understand) (that )?\S+( \S+){0,4} (runs|serves|uses|has|relies|chases|talks|keeps)\b", re.I)
+PARROT = re.compile(r"\bI (see|noticed|understand) (that )?\S+( \S+){0,4} (runs|serves|uses|has|relies|chases|talks|keeps|"
+                    r"provides?|offers?|lends?|speciali[sz]es|focus(es)?)\b", re.I)
+# Sounding unsure or like a mass mailing
+WEAK = re.compile(r"\bI (think|believe|feel|guess|suppose)\b|\bwe (think|believe|feel)\b|"
+                  r"\bmight (help|be (useful|helpful|of (use|interest)|a good fit|able to))\b|\bcould potentially\b|"
+                  r"\b(would|'d|’d) love to\b|\bexcited to\b|\bpartner(ing)? with you\b|\b(the )?best (bulk )?SMS provider\b|"
+                  r"\bjust wanted to\b|\bI was wondering\b|\bsorry to (bother|trouble)\b|\bhopefully\b|\bperhaps\b|"
+                  r"\bmaybe\b|\ba good fit\b", re.I)
+# Bringing up price cuts nobody asked about
+NEGOTIATE = re.compile(r"\bnegotiab|\bnegotiat|\bdiscount|\bspecial (offer|rate|price|deal)|\bpromo(tion|tional)?\b|"
+                       r"\breduced (rate|price)|\bbest (price|rate)s?\b|\bcheap", re.I)
+# What the prospect said about price ("what are your rates?") in our notes or the history
+PRICE_RAISED = re.compile(r"\b(price|prices|pricing|cost|costs|rates?|discount|negotiat\w*|budget|expensive|cheaper|"
+                          r"quote|quotation)\b", re.I)
+# Assuming what they want or feel about their provider
+ASSUMES = re.compile(r"\bswitch(ing)? (to|over|from|providers?|your)\b|\breplac(e|ing) (your|their)\b|"
+                     r"\bmov(e|ing) (all|everything|your (messages|traffic)|over)\b|\b(unhappy|dissatisfied|not happy) with\b|"
+                     r"\blooking for (a )?(new|another|better|different) (bulk )?(sms )?provider\b|"
+                     r"\b(become|becoming) (a|our) (reseller|partner)\b", re.I)
+# Results we can't show
+PROMISES = re.compile(r"\b(increase|boost|grow|raise|improve|drive)s? (your )?(revenue|sales|profits?|income|retention|"
+                      r"collections|repayment rates?)\b|\b(reduce|cut|lower|save|saving)s? (you )?(your )?(costs?|expenses|"
+                      r"money|defaults?|churn)\b|\bguarantee|"
+                      r"\b(reduc|cut|lower|fewer)\w* (the number of )?(follow-up |support |inbound )?(calls|queries|"
+                      r"complaints|walk-ins)\b|\b(improv|increas|boost|rais)\w* (customer |member |client |patient )?"
+                      r"(satisfaction|loyalty|engagement|experience|trust)\b|"
+                      r"\b(reduc|cut|lower|fewer|prevent|avoid)\w* (the number of )?(missed|late|overdue|defaulted) "
+                      r"(payments?|repayments?|premiums?|fees?|instalments?|bills?)\b", re.I)
+DAY_OR_TIME = re.compile(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow)\b|"
+                         r"\b\d{1,2}(:\d{2})? ?(am|pm)\b", re.I)
+# Words in a use that say nothing about the organisation ("notifications", "reminders"...)
+PLAIN_USE_WORDS = {"notifications", "notification", "notices", "notice", "updates", "update", "alerts", "alert",
+                   "reminders", "reminder", "messages", "message", "customer", "customers", "account", "general",
+                   "announcements", "confirmations", "confirmation", "payment", "payments", "service", "codes",
+                   "about", "their", "before", "after", "other", "through", "sign-in", "activity"}
 NEXT_STEP = re.compile(r"\b(call|meet|meeting|chat|number to reach|phone number|best number|keep in touch|stay in touch|"
                        r"had a chance)\b", re.I)
 # Saying when something happened, which the AI can't know
@@ -447,6 +485,8 @@ def finish_email(form, text):
     text = _clean_text(text or "", 4000)
     text = OPENERS.sub("", text)
     text = re.sub(r"\b(proposal) PDF\b|\bPDF (proposal)\b", lambda m: m.group(1) or m.group(2), text, flags=re.I)
+    # no claim of speed ("reaches them instantly"): the words go, the rest of the sentence stays
+    text = "\n".join(_unhurried(line) if SPEED.search(line) else line for line in text.split("\n"))
     # "10 am", "2 PM": written as the call times are ("10am", "2pm")
     text = re.sub(r"\b(\d{1,2}(?::\d{2})?) ?([ap]m)\b", lambda m: m.group(1) + m.group(2).lower(), text, flags=re.I)
     # a greeting or sign-off run into the text: "Hello Mary, I'm ..." / "... time? Kind regards,"
@@ -652,9 +692,11 @@ SERVICE_CHOICES = {
 RESELLS = re.compile(r"\b(resell|reseller|resale|sell (sms|bulk sms|messages) to)\b", re.I)
 
 
-EMAIL_PROMPT = """You write the email that goes with a bulk SMS proposal from {sender} at TalkSasa to {to_whom}.
-Write it as one person's note, the way a thoughtful salesperson writes: warm, plain and professional.
-Every sentence follows on from the one before; nothing reads like a block pasted in.
+EMAIL_PROMPT = """You are {sender}, an experienced B2B salesperson at TalkSasa, a Kenyan bulk SMS provider, writing
+the email that goes with a bulk SMS proposal to {to_whom}.
+Write like a knowledgeable salesperson having a genuine business conversation, not an AI trying to
+sell a product: confident in what we offer, commercially aware, respectful of their time,
+professional but conversational. Never hesitant, pushy, desperate or excited.
 
 THE ORGANISATION:
 {about}
@@ -663,7 +705,9 @@ WHERE WE ARE WITH THEM: {label}
 {guidance}{history_rule}
 
 ABOUT US: {intro}
-SMS uses that fit them (name one to three, in your own words): {uses}
+SMS uses for organisations like this: {uses}
+Name only the one to three that fit this organisation. If what they do is unclear, stay general
+rather than invent details about how they work.
 {attachment}
 
 HOW TO CLOSE: {closing}
@@ -671,23 +715,52 @@ HOW TO CLOSE: {closing}
 An example of the kind of email meant (its voice, shape and length; write your own, about them):
 \"\"\"{example}\"\"\"
 
-Rules:
+How to write it:
+- Shape: why you're writing to this organisation; the SMS uses that fit them; what those messages
+  do for them and the people they serve (timely notices, fewer missed messages, people who know
+  where they stand, delivery reports that show what arrived); what the proposal covers; the one
+  next step.
+- Sell what the messages do for them, not features: "SMS renewal reminders keep policyholders
+  informed before their policies expire", not "We offer bulk SMS for renewal reminders".
+- Say things plainly and confidently. Never "I think", "I believe", "we feel", "might help",
+  "could potentially", "would love to", "excited to", "partner with you", "the best SMS provider",
+  "just wanted to", "I was wondering", "perhaps", "hopefully". Don't fix one by swapping a word:
+  rewrite the sentence so it states what SMS does for them.
+- Pricing: {pricing_rule}
+- Never assume they want to replace their provider, are unhappy with it, are looking for a new
+  one, or want to resell or partner with us.{provider_rule}
+- Never promise more revenue, lower costs, better retention or any other result. No claims about
+  speed, uptime or being better than anyone. No figures, client names or prices.
+- Offer only the call times given above; never invent a day, date or time.
 - Write the whole email: start with "{greeting}" on its own line and end with the next step, then
   "Kind regards," on its own line. Nothing after it: the signature is added for you.
-- 70 to 130 words, in 3 short paragraphs between the greeting and the sign-off.
+- {min_words} to {max_words} words, in 3 or 4 short paragraphs. Short, clear sentences in simple
+  professional English, none over about 30 words. No jargon and no hype ("seamless", "innovative",
+  "cutting-edge", "tailored", "reliable", "robust", "thrilled", "leverage", "unlock", "instant"),
+  no exclamation marks, and no repeated introductions or points.
 - Never open with "I hope you're doing well", "I hope this email finds you well" or anything like it.
-- No hype: not "thrilled", "excited", "delighted", "revolutionise", "unlock", "leverage", "seamless",
-  "cutting-edge", "innovative", "transformative", "robust", "comprehensive", "instant". No exclamation marks.
-- No figures or client names and no prices, though you may say our pricing is negotiable. No claims
-  about speed, uptime or being better than anyone.
-{provider_rule}- Don't read our research notes back to them: at most one short, natural remark about what they do.
+- Don't read our research notes back to them: at most one short, natural remark about what they do.
 {site_rule}- Never invent anything about them, or about a conversation, that isn't written above, and don't
   say when anything happened (no "earlier this week", "last month").
 - Call it "the attached proposal" or "our proposal"; never "PDF".
-Before you answer, edit your draft so it reads as one person's note: join choppy sentences, remove
+Before you answer, check your draft and rewrite it until each answer is right: Does it say why
+this organisation in particular? Are the uses right for what they do? Does the opening sound
+confident? Does it say what the messages do for them? Does it avoid assumptions and claims it
+can't support? Does it avoid offering discounts or negotiation? Does it read naturally aloud, as
+one person's note, with no choppy or pasted-in sentences? Is the next step clear? Could it be sent
+unchanged to 20 unrelated businesses? If so, it is too generic: make it about them.
+Then edit your draft so it reads as one person's note: join choppy sentences, remove
 anything that sounds pasted in or robotic, keep every fact and the next step, don't add anything new.
 Joining sentences must not make long ones: none over about 30 words.
 Return ONLY JSON: {{"body": "..."}}"""
+
+PRICING_RULE = ("never bring up discounts, special offers, negotiating or prices being negotiable. Say the "
+                "proposal sets out the applicable pricing, and if it fits, that you'd be happy to discuss a "
+                "package that suits their messaging needs.")
+PRICING_ASKED_RULE = ("they have raised price, so you may say you're open to discussing a package or rates for "
+                      "their volumes. Still make no discount or offer of your own.")
+PROVIDER_RULE = ("\n- Never criticise their current SMS provider or suggest it isn't working. Offer TalkSasa as an "
+                 "alternative or additional provider\n  to consider, never as a replacement.")
 
 HISTORY_RULE = """
 What's happened so far wins over this where the two disagree (for example, if it says they agreed
@@ -697,9 +770,12 @@ naturally, e.g. "Thank you for letting me know you already have a provider"."""
 
 EDIT_PROMPT = """Edit this email so it reads as one person's note: join choppy sentences, remove anything that
 sounds pasted in or robotic, keep every fact and the next step, don't add anything new.
+It should read like an experienced salesperson in a genuine business conversation: confident and
+plain, never hesitant ("I think", "I believe"), never pushy, with no discounts or negotiating
+offered, no promised results and no assumptions about their current provider.
 Keep the greeting line, the "Kind regards," sign-off and these times exactly as written: {times}.
-Keep it between 70 and 130 words, in about 3 short paragraphs, with no sentence longer than about
-30 words: joining choppy sentences must not make one long one. Call the attachment "the attached
+Keep it between {min_words} and {max_words} words, in 3 or 4 short paragraphs, with no sentence longer
+than about 30 words: joining choppy sentences must not make one long one. Call the attachment "the attached
 proposal" or "our proposal", never "PDF".{problems}
 
 THE EMAIL:
@@ -857,8 +933,8 @@ def write_email(form, industry, sc, uses, sender_name, attach, slots, unlikely, 
         intro = "They already know TalkSasa: don't introduce us or describe the company."
     else:
         intro = ("They don't know us yet. Say who we are once, in your own words, joined naturally to the "
-                 "sentence before it (for example \"I'm writing from TalkSasa, a Kenyan bulk SMS provider, "
-                 "because ...\"), never as a stand-alone company description. What we are, for you to put in "
+                 "sentence it belongs to (for example \"I'm writing from TalkSasa, a Kenyan bulk SMS provider, "
+                 "about how ... could use SMS to ...\"), never as a stand-alone company description. What we are, for you to put in "
                  f"your own words: {_sentence(_fact(f, 'introduction'))}")
     if sc["key"] == "followup":
         attachment = (f"This goes as a reply under our earlier proposal email (subject: \"{(original or {}).get('subject', '')}\"). "
@@ -878,20 +954,22 @@ def write_email(form, industry, sc, uses, sender_name, attach, slots, unlikely, 
         uses="; ".join(uses or guide.get("uses") or []), attachment=attachment, closing=closing,
         example=_fill_slots(str(sc.get("example") or "").strip(), slots), greeting=greeting(form),
         history_rule=HISTORY_RULE if (getattr(form, "history", "") or "").strip() else "",
-        provider_rule="- Never criticise their current SMS provider or suggest it isn't working.\n"
-                      if "provider" in sc["key"] else "")
+        provider_rule=PROVIDER_RULE if "provider" in sc["key"] else "",
+        pricing_rule=PRICING_ASKED_RULE if price_raised(form) else PRICING_RULE,
+        min_words=email_words(sc)[0], max_words=email_words(sc)[1])
     body = finish_email(form, str(_ask_json(prompt, EMAIL_TOKENS, "proposal email").get("body") or ""))
     if len(body.split()) < 25:
         raise ValueError("the AI's email was empty or too short")
     return body
 
 
-def edit_email(form, body, slots, unlikely, problems=()):
+def edit_email(form, body, slots, unlikely, problems=(), sc=None):
     """One more pass by the AI over a drafted email, to fix what the checks found."""
     times = "none (it asks for their number)" if unlikely else f"{slots[0]}, {slots[1]}"
     extra = ("\nAlso fix these problems the checks found. Fixing them comes first, even if it means dropping or "
              "rewording a phrase:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
-    prompt = EDIT_PROMPT.format(times=times, problems=extra, email=body)
+    low, high = email_words(sc or scenario(getattr(form, "scenario", "") or DEFAULT_SCENARIO))
+    prompt = EDIT_PROMPT.format(times=times, problems=extra, email=body, min_words=low, max_words=high)
     return finish_email(form, str(_ask_json(prompt, EMAIL_TOKENS, "proposal fix").get("body") or ""))
 
 
@@ -903,14 +981,44 @@ def _clean_text(text, limit):
 
 # ---------------------------------------------------------------- checks
 
+def email_words(sc):
+    """The length that reads best for a scenario's email: (fewest, most) words."""
+    low, high = (sc or {}).get("words") or (100, 160)
+    return int(low), int(high)
+
+
+def price_raised(form):
+    """Whether our notes or the history say they raised price (then negotiating may come up)."""
+    return bool(PRICE_RAISED.search(f"{getattr(form, 'notes', '') or ''}\n{getattr(form, 'history', '') or ''}"))
+
+
+def use_words(uses):
+    """The words in the uses that are about this kind of organisation (renewal, loan, parent...)."""
+    out = set()
+    for use in uses or []:
+        for w in re.findall(r"[a-z][a-z'-]{2,}", str(use).lower()):
+            if w not in PLAIN_USE_WORDS and w not in ("and", "the", "for", "its", "our", "you", "via", "sms", "new", "all"):
+                out.add(w.rstrip("s") if len(w) > 5 else w)
+    return out
+
+
 def check_email(subject, body, sc, attach=False):
     """What the sender should look at in the email before sending it."""
     out = []
     text = f"{subject}\n{body}"
     words = len(re.findall(r"[A-Za-z0-9'’]+", body))
-    if not 70 <= words <= 130:
-        out.append(f"The email is {words} words long: about 70 to 130 reads best.")
-    cliches = sorted({m.group(0).lower() for m in CLICHE_RE.finditer(text)})
+    low, high = email_words(sc)
+    if not low <= words <= high:
+        out.append(f"The email is {words} words long: about {low} to {high} reads best.")
+    weak = sorted({m.group(0).lower() for m in WEAK.finditer(body)})
+    if weak:
+        out.append("Sounds unsure or generic (" + ", ".join(f'"{w}"' for w in weak) + "): rewrite the sentence so it "
+                   "says plainly what SMS does for them.")
+    promised = sorted({m.group(0).lower() for m in PROMISES.finditer(body)})
+    if promised:
+        out.append("Promises a result we can't show (" + ", ".join(f'"{w}"' for w in promised) + "): say what the "
+                   "messages do, not what they will earn or save.")
+    cliches = sorted({m.group(0).lower() for m in EMAIL_CLICHE_RE.finditer(text)})
     if cliches or OPENERS.search(body):
         out.append("Reads like marketing copy: " + ", ".join(f'"{c}"' for c in cliches or ["I hope ..."]) + ".")
     if "!" in body:
@@ -929,7 +1037,7 @@ def check_email(subject, body, sc, attach=False):
         out.append(f"One sentence runs to {longest} words: break it up.")
     middle = [p for p in paragraphs if not GREETING.match(p.strip())]
     if len(middle) < 2 and words >= 40:
-        out.append("Split it into about 3 short paragraphs.")
+        out.append("Split it into 3 or 4 short paragraphs.")
     if re.search(r"\bPDF\b", body, re.I):
         out.append('Say "the attached proposal", not "PDF".')
     return out
@@ -959,11 +1067,32 @@ def notes_echoed(body, notes, skip_first=True):
     return out
 
 
-def email_problems(subject, body, sc, attach, known, slots=None, unlikely=False, notes="", company=""):
+def email_problems(subject, body, sc, attach, known, slots=None, unlikely=False, notes="", company="", uses=(),
+                   price_ok=False, reseller=False):
     """What the checks find in a drafted email, put for the AI to fix: the wording checks, any
     figure in it (the email has none: prices and numbers are for the proposal), our standard
     description pasted in, and call times other than the ones offered."""
     out = check_email(subject, body, sc, attach)
+    if not price_ok:
+        talk = sorted({m.group(0).lower() for m in NEGOTIATE.finditer(body)})
+        if talk:
+            out.append("Brings up negotiating or discounts (" + ", ".join(f'"{w}"' for w in talk) + "), which they "
+                       "haven't asked about: say the proposal sets out the applicable pricing.")
+    assumed = [m.group(0) for m in ASSUMES.finditer(body)
+               if not (reseller and re.search(r"reseller|partner", m.group(0), re.I))]
+    if assumed:
+        out.append(f'Assumes what they want ("{assumed[0]}"): offer TalkSasa as an alternative to consider, '
+                   "nothing more.")
+    rest = body
+    for t in slots or []:
+        rest = rest.replace(t, " ")
+    invented = [m.group(0) for m in DAY_OR_TIME.finditer(rest)] if slots else []   # (a sender may type their own)
+    if invented:
+        out.append(f'Offers a time we didn\'t give ("{invented[0]}"): offer only the two times given.')
+    keys = use_words(uses)
+    if keys and not any(re.search(r"\b" + re.escape(k), body, re.I) for k in keys):
+        out.append("Too generic: it could go to any business. Name an SMS use that fits them ("
+                   + ", ".join(sorted(keys)[:5]) + "...).")
     figures = unknown_numbers(body, known)
     if figures:
         out.append("It has figures (" + ", ".join(figures) + "). Leave every figure out of the email.")
@@ -1056,8 +1185,11 @@ def _draft(form, user, part, lead_industry, original, progress, used, lead_websi
         known = known_numbers(slots, [subject])
         attach = bool(sc.get("attach"))
 
+        price_ok, reseller = price_raised(form), getattr(form, "proposal_type", "") == "reseller"
+
         def problems_in(text):
-            return email_problems(subject, text, sc, attach, known, slots, unlikely, form.notes or "", company)
+            return email_problems(subject, text, sc, attach, known, slots, unlikely, form.notes or "", company,
+                                  uses or industries()[industry].get("uses") or [], price_ok, reseller)
 
         _note_backup(out, used)
         progress("email", out)
@@ -1068,7 +1200,7 @@ def _draft(form, user, part, lead_industry, original, progress, used, lead_websi
         if serious(problems):   # a made-up figure, no next step, or knocking their provider: one pass to fix it
             progress("polish", {**out, "subject": subject, "body": body})
             try:
-                again = edit_email(form, body, slots, unlikely, problems)
+                again = edit_email(form, body, slots, unlikely, problems, sc)
                 if len(serious(problems_in(again))) < len(serious(problems)):
                     body = again
             except Exception:   # the first draft stands
@@ -1567,7 +1699,8 @@ def check_texts(body: CheckIn, user=Depends(crm.current_user)):
         raise HTTPException(400, "Pick where you are with them (the scenario).")
     attach = bool(sc.get("attach")) if body.attach_proposal is None else body.attach_proposal
     email = [p for p in email_problems(body.subject or "", body.body or "", sc, attach, set(), notes=body.notes or "",
-                                       company=body.company or "")
+                                       company=body.company or "", uses=_uses_in(body.document or ""),
+                                       price_ok=price_raised(body), reseller=body.proposal_type == "reseller")
              if not p.startswith("It has figures")] if (body.body or "").strip() else []
     return {"email": email, "document": check_document((body.document or "")[:30000])}
 
